@@ -1,0 +1,1657 @@
+---
+title: "Predicting term-deposit subscription (UCI Bank Marketing): complete analysis in R"
+subtitle: "Statistical Learning II Exam: every line of code in one commented document"
+date: today
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-depth: 3
+    number-sections: false
+    code-fold: false
+    code-tools: true
+    df-print: default
+execute:
+  echo: true
+  warning: false
+  message: false
+  cache: false
+fig-width: 9
+fig-height: 5
+---
+
+This single Quarto document contains **all** the R code of the project (the same code as the
+separate scripts in `R/`, which are kept unchanged), with comments and short explanations.
+Rendering it runs the whole analysis from the raw data file to the saved model:
+
+1. **Setup and helper functions**: paths and plot style, the preprocessing recipe, metrics,
+   the neural-network code and the prediction function used by the Shiny app.
+2. **Part 1. Data, train/test split and exploratory analysis** (training set only).
+3. **Part 2. Model development and tuning**: lasso (`glmnet`), SVM (`e1071`), deep and
+   single-layer neural networks (`torch` + `luz`), all tuned on the training data only.
+4. **Part 3. Test-set comparison, interpretation and the saved model.**
+5. **Part 4. Every number and table in the report**, computed from the data and the fitted
+   models, with a ledger saved to `results/report_numbers.csv`.
+
+# Setup and helper functions
+
+## Packages, paths, plot style and utilities
+
+
+```{r setup-1}
+suppressPackageStartupMessages({
+  library(ggplot2)
+  library(patchwork)
+})
+
+ROOT <- Sys.getenv("BANK_ROOT", ".")
+FIG <- file.path(ROOT, "figures"); RES <- file.path(ROOT, "results")
+MOD <- file.path(ROOT, "models"); CACHE <- file.path(RES, "cache")
+for (d in c(FIG, RES, MOD, CACHE)) dir.create(d, showWarnings = FALSE, recursive = TRUE)
+SEED <- 2026
+N_CORES <- as.integer(Sys.getenv("N_CORES", max(1, parallel::detectCores() - 0)))
+
+BLUE <- "#257de0"; ORANGE <- "#f47230"; AQUA <- "#00b894"; YELLOW <- "#f2a600"; MAGENTA <- "#ee7fac"
+SERIES <- c(BLUE, ORANGE, AQUA, YELLOW)
+INK <- "#191919"; INK2 <- "#666666"; GRID <- "#e6e6e6"
+
+theme_set(
+  theme_minimal(base_size = 9) +
+    theme(panel.grid.major = element_line(colour = GRID, linewidth = 0.4),
+          panel.grid.minor = element_blank(),
+          axis.line = element_line(colour = INK2, linewidth = 0.3),
+          axis.text = element_text(colour = INK2), plot.title = element_text(size = 10, colour = INK),
+          legend.position = "bottom", legend.title = element_blank(),
+          strip.text = element_text(size = 9, colour = INK))
+)
+
+save_fig <- function(p, name, w = 6, h = 3.5) {
+  ggsave(file.path(FIG, name), p, width = w, height = h, dpi = 200, bg = "white")
+  # show the saved PNG in this document (keeps its own width : height ratio)
+  if (isTRUE(getOption("knitr.in.progress"))) {
+    grid::grid.newpage(); grid::grid.raster(png::readPNG(file.path(FIG, name)))
+  } else print(p) # running the code in R / RStudio: show the plot in the Plots pane
+  invisible(p)
+}
+
+#' Re-use an expensive object if it was already computed (makes reruns cheap).
+#' Delete results/cache/ to recompute everything.
+cached <- function(name, expr) {
+  path <- file.path(CACHE, paste0(name, ".rds"))
+  if (file.exists(path)) return(readRDS(path))
+  obj <- force(expr); saveRDS(obj, path); obj
+}
+
+#' Portable parallel lapply. Forks on Linux/macOS; uses a socket (PSOCK) cluster
+#' on Windows, or when torch is loaded (torch is not fork-safe). PSOCK workers get
+#' a copy of every object in the global environment.
+par_lapply <- function(X, FUN, cores = N_CORES, packages = c("recipes", "glmnet", "e1071")) {
+  if (cores <= 1) return(lapply(X, FUN))
+  if (.Platform$OS.type == "windows" || "torch" %in% loadedNamespaces()) {
+    cl <- parallel::makeCluster(cores); on.exit(parallel::stopCluster(cl))
+    parallel::clusterExport(cl, ls(globalenv(), all.names = TRUE), envir = globalenv())
+    parallel::clusterCall(cl, function(pk) {
+      for (p in pk) suppressPackageStartupMessages(library(p, character.only = TRUE)); NULL }, packages)
+    parallel::parLapplyLB(cl, X, FUN)
+  } else {
+    parallel::mclapply(X, FUN, mc.cores = cores, mc.preschedule = FALSE)
+  }
+}
+
+pct <- function(x, d = 1) paste0(formatC(100 * x, format = "f", digits = d), "%")
+```
+
+
+## Preprocessing recipe, custom feature-engineering step and metrics
+
+Everything that learns a number from the data (winsorisation limits, imputation modes,
+centring/scaling constants, dummy levels) is estimated by `prep()` on training rows only and
+re-applied unchanged by `bake()` to validation folds, the test set and new data.
+
+
+```{r feat-1}
+suppressPackageStartupMessages({
+  library(recipes)
+})
+
+TARGET <- "y"
+LEAKY <- "duration" # only known after the call has ended -> excluded
+RAW_NUMERIC <- c("age", "balance", "day", "campaign", "pdays", "previous")
+RAW_CATEGORICAL <- c("job", "marital", "education", "default", "housing", "loan",
+                     "contact", "month", "poutcome")
+RAW_FEATURES <- c(RAW_NUMERIC, RAW_CATEGORICAL)
+MONTHS <- c("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+LEVELS <- list(
+  job = c("admin.", "blue-collar", "entrepreneur", "housemaid", "management", "retired",
+          "self-employed", "services", "student", "technician", "unemployed", "unknown"),
+  marital = c("divorced", "married", "single"),
+  education = c("primary", "secondary", "tertiary", "unknown"),
+  default = c("no", "yes"), housing = c("no", "yes"), loan = c("no", "yes"),
+  contact = c("cellular", "telephone", "unknown"),
+  month = MONTHS,
+  poutcome = c("failure", "other", "success", "unknown")
+)
+
+#' Read bank-full.csv, drop `duration`, set factor levels; y is a factor (no, yes).
+load_raw <- function(path) {
+  df <- read.csv(path, sep = ";", stringsAsFactors = FALSE)
+  df[[LEAKY]] <- NULL
+  as_model_frame(df)
+}
+
+#' Make sure a data frame of raw inputs has the right types (used for new data too).
+as_model_frame <- function(df) {
+  for (v in RAW_NUMERIC) df[[v]] <- as.numeric(df[[v]])
+  for (v in RAW_CATEGORICAL) df[[v]] <- factor(as.character(df[[v]]), levels = LEVELS[[v]])
+  if (TARGET %in% names(df)) df[[TARGET]] <- factor(df[[TARGET]], levels = c("no", "yes"))
+  df
+}
+```
+
+### A custom recipe step: feature engineering with limits learned on training data
+
+* pdays = -1 means "never contacted before": split into a 0/1 flag and log1p(days since last contact), set to 0 for the never-contacted group. * balance: winsorised at the training 1st/99th percentiles, then signed log sign(x) * log1p(|x|) (very right-skewed and can be negative). * campaign, previous: capped at the training 99th percentile, then log1p. * job / education "unknown" -> NA (imputed later with the training mode); contact / poutcome "unknown" kept as its own level (informative).
+
+```{r feat-2}
+step_bank <- function(recipe, ..., role = "predictor", trained = FALSE, lower_q = 0.01,
+                      upper_q = 0.99, limits = NULL, skip = FALSE,
+                      id = rand_id("bank")) {
+  add_step(recipe, step_bank_new(trained = trained, role = role, lower_q = lower_q,
+                                 upper_q = upper_q, limits = limits, skip = skip, id = id))
+}
+
+step_bank_new <- function(trained, role, lower_q, upper_q, limits, skip, id) {
+  step(subclass = "bank", trained = trained, role = role, lower_q = lower_q,
+       upper_q = upper_q, limits = limits, skip = skip, id = id)
+}
+
+prep.step_bank <- function(x, training, info = NULL, ...) {
+  lim <- list(
+    bal = unname(quantile(training$balance, c(x$lower_q, x$upper_q), type = 7)),
+    camp_hi = unname(quantile(training$campaign, x$upper_q, type = 7)),
+    prev_hi = unname(quantile(training$previous, x$upper_q, type = 7))
+  )
+  step_bank_new(trained = TRUE, role = x$role, lower_q = x$lower_q, upper_q = x$upper_q,
+                limits = lim, skip = x$skip, id = x$id)
+}
+
+bake.step_bank <- function(object, new_data, ...) {
+  L <- object$limits
+  bal <- pmin(pmax(new_data$balance, L$bal[1]), L$bal[2])
+  contacted <- new_data$pdays != -1
+  new_data$balance_slog <- sign(bal) * log1p(abs(bal))
+  new_data$campaign_log <- log1p(pmin(new_data$campaign, L$camp_hi))
+  new_data$previous_log <- log1p(pmin(new_data$previous, L$prev_hi))
+  new_data$prev_contacted <- as.numeric(contacted)
+  new_data$pdays_log <- ifelse(contacted, log1p(pmax(new_data$pdays, 0)), 0)
+  for (v in c("job", "education")) {
+    z <- as.character(new_data[[v]]); z[z == "unknown"] <- NA
+    new_data[[v]] <- factor(z, levels = setdiff(LEVELS[[v]], "unknown"))
+  }
+  new_data$balance <- NULL; new_data$campaign <- NULL
+  new_data$previous <- NULL; new_data$pdays <- NULL
+  tibble::as_tibble(new_data)
+}
+
+print.step_bank <- function(x, width = max(20, options()$width - 30), ...) {
+  cat("Bank feature engineering (pdays flag, winsorise + log balance/campaign/previous)\n")
+  invisible(x)
+}
+
+tidy.step_bank <- function(x, ...) {
+  if (is_trained(x)) {
+    tibble::tibble(term = c("balance_lo", "balance_hi", "campaign_hi", "previous_hi"),
+                   value = c(x$limits$bal, x$limits$camp_hi, x$limits$prev_hi), id = x$id)
+  } else tibble::tibble(term = character(), value = numeric(), id = x$id)
+}
+
+NUM_OUT <- c("age", "balance_slog", "day", "campaign_log", "previous_log", "pdays_log",
+             "prev_contacted")
+
+#' The full preprocessing recipe. prep() it on training rows only.
+bank_recipe <- function(train) {
+  ptype <- train[0, c(RAW_FEATURES, TARGET)]; rm(train) # keep no data in the recipe's environment
+  recipe(y ~ ., data = ptype) |>
+    step_bank() |>
+    step_impute_mode(job, education) |>      # training mode
+    step_normalize(all_of(NUM_OUT)) |>       # training mean / SD
+    step_dummy(all_nominal_predictors(), one_hot = TRUE) # all levels kept (49 features)
+}
+
+#' Drop the copy of the training data that prep() keeps (recipe$template); bake()
+#' on new data does not need it, and it would make the saved model ~0.7 MB larger.
+#' Also point the steps' column selectors (quosures) at the global environment, so the
+#' saved object does not drag along the environment they were created in.
+slim_recipe <- function(rec) {
+  rec$template <- rec$template[0, ]
+  for (i in seq_along(rec$steps)) {
+    tm <- rec$steps[[i]]$terms
+    if (!is.null(tm)) rec$steps[[i]]$terms <- structure(lapply(tm, rlang::quo_set_env, env = globalenv()), class = class(tm))
+  }
+  rec
+}
+
+#' Bake new raw data into the numeric model matrix
+bake_matrix <- function(rec_prepped, newdata) {
+  as.matrix(bake(rec_prepped, new_data = as_model_frame(newdata), all_predictors()))
+}
+```
+
+### Metrics (written out so they match the textbook definitions)
+
+```{r feat-3}
+auc_roc <- function(y, p) { # y in {0,1}; Mann-Whitney form of the ROC-AUC
+  r <- rank(p); n1 <- sum(y == 1); n0 <- length(y) - n1
+  (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}
+avg_precision <- function(y, p) { # PR-AUC as average precision (step-wise)
+  o <- order(p, decreasing = TRUE); y <- y[o]; p <- p[o]
+  tp <- cumsum(y); fp <- cumsum(1 - y)
+  last <- c(diff(p) != 0, TRUE)              # handle ties: evaluate at distinct scores
+  tp <- tp[last]; fp <- fp[last]
+  prec <- tp / (tp + fp); rec <- tp / sum(y)
+  sum(diff(c(0, rec)) * prec)
+}
+log_loss <- function(y, p, eps = 1e-15) { p <- pmin(pmax(p, eps), 1 - eps); -mean(y * log(p) + (1 - y) * log(1 - p)) }
+brier <- function(y, p) mean((p - y)^2)
+
+#' Stratified k-fold ids (same idea as caret::createFolds / sklearn StratifiedKFold)
+strat_folds <- function(y, k = 5, seed = 2026) {
+  set.seed(seed)
+  f <- integer(length(y))
+  for (lev in unique(y)) {
+    i <- which(y == lev)
+    f[i] <- sample(rep_len(seq_len(k), length(i)))
+  }
+  f
+}
+
+#' Stratified sample of row indices (fraction or count)
+strat_sample <- function(y, n, seed = 2026) {
+  set.seed(seed)
+  frac <- n / length(y)
+  sort(unlist(lapply(split(seq_along(y), y), function(i) sample(i, round(length(i) * frac)))))
+}
+
+#' Threshold that maximises F1 on (y, p)
+best_f1_threshold <- function(y, p) {
+  o <- order(p, decreasing = TRUE); ys <- y[o]; ps <- p[o]
+  tp <- cumsum(ys); fp <- cumsum(1 - ys); last <- c(diff(ps) != 0, TRUE)
+  prec <- tp / (tp + fp); rec <- tp / sum(y); f1 <- 2 * prec * rec / (prec + rec)
+  f1[!last] <- NA
+  k <- which.max(f1)
+  list(threshold = ps[k], f1 = f1[k])
+}
+```
+
+
+## Prediction from a saved model (also used by the Shiny app)
+
+
+```{r pred-1}
+relu <- function(z) pmax(z, 0)
+
+nn_forward <- function(layers, Z) {
+  h <- Z
+  for (k in seq_along(layers)) {
+    h <- h %*% t(layers[[k]]$W) + rep(layers[[k]]$b, each = nrow(h))
+    if (k < length(layers)) h <- relu(h)
+  }
+  1 / (1 + exp(-as.numeric(h)))
+}
+
+svm_score <- function(fit, Z) { # decision value oriented so that larger = more "yes"
+  dv <- attr(predict(fit, Z, decision.values = TRUE), "decision.values")
+  if (colnames(dv)[1] == "yes/no") as.numeric(dv) else -as.numeric(dv)
+}
+
+predict_bank <- function(obj, newdata) {
+  Z <- bake_matrix(obj$recipe, newdata)
+  switch(obj$type,
+    nn = nn_forward(obj$layers, Z),
+    lasso = as.numeric(predict(obj$fit, Z, s = obj$lambda, type = "response")),
+    svm = {
+      s <- svm_score(obj$fit, Z)
+      if (!is.null(obj$platt)) as.numeric(plogis(obj$platt[1] + obj$platt[2] * s))
+      else attr(predict(obj$fit, Z, probability = TRUE), "probabilities")[, "yes"]
+    },
+    stop("unknown model type"))
+}
+```
+
+
+## Neural networks with torch + luz
+
+The network code follows the torch version of the ISLR Chapter 10 lab.
+
+
+```{r nn-1}
+Sys.setenv(OMP_NUM_THREADS = "1", MKL_NUM_THREADS = "1")
+suppressPackageStartupMessages({ library(torch); library(luz) })
+
+#' Fully connected network: p inputs -> ReLU hidden layers -> 1 output (logit).
+bank_net <- nn_module(
+  "bank_net",
+  initialize = function(p, hidden) {
+    layers <- list(); d <- p
+    for (h in hidden) { layers <- c(layers, nn_linear(d, h), nn_relu()); d <- h }
+    layers <- c(layers, nn_linear(d, 1))
+    self$net <- do.call(nn_sequential, layers)
+  },
+  forward = function(x) self$net(x)$squeeze(2)
+)
+
+to_t <- function(Z, y = NULL) {
+  x <- torch_tensor(Z, dtype = torch_float())
+  if (is.null(y)) return(x)
+  list(x, torch_tensor(as.numeric(y), dtype = torch_float()))
+}
+
+#' Train one network. With valid data: early stopping on validation loss
+#' (patience epochs) and the weights of the best epoch are restored.
+#' L2 penalty: Adam's weight_decay adds wd * w to every gradient, i.e. it adds
+#' (wd / 2) * sum(w^2) to the mean cross-entropy (ISLR 10.7.2 ridge penalty).
+fit_net <- function(Za, ya, hidden, wd, seed, epochs = 150, Zv = NULL, yv = NULL,
+                    patience = 15, lr = 1e-3, batch_size = 256, early_stop = TRUE) {
+  torch_manual_seed(seed); set.seed(seed)
+  cbs <- list()
+  if (!is.null(Zv) && early_stop)
+    cbs <- list(luz_callback_early_stopping(monitor = "valid_loss", patience = patience, min_delta = 1e-5),
+                luz_callback_keep_best_model(monitor = "valid_loss", min_delta = 1e-5))
+  mod <- bank_net |>
+    setup(loss = nn_bce_with_logits_loss(), optimizer = optim_adam,
+          metrics = list(luz_metric_binary_auroc(from_logits = TRUE))) |>
+    set_hparams(p = ncol(Za), hidden = hidden) |>
+    set_opt_hparams(lr = lr, weight_decay = wd)
+  fit(mod, to_t(Za, ya), epochs = epochs,
+      valid_data = if (!is.null(Zv)) to_t(Zv, yv) else NULL,
+      dataloader_options = list(batch_size = batch_size, shuffle = TRUE),
+      callbacks = cbs, verbose = FALSE)
+}
+
+#' Per-epoch history (train/valid loss and AUC) as a wide data frame
+net_history <- function(fitted) {
+  m <- get_metrics(fitted)
+  m$key <- paste(m$set, m$metric, sep = "_")
+  h <- reshape(m[, c("epoch", "key", "value")], idvar = "epoch", timevar = "key", direction = "wide")
+  names(h) <- sub("^value\\.", "", names(h))
+  h[order(h$epoch), ]
+}
+
+#' Predicted P(yes) from a fitted luz model
+net_prob <- function(fitted, Z) {
+  fitted$model$eval()
+  with_no_grad(as.numeric(torch_sigmoid(fitted$model(to_t(Z)))))
+}
+
+#' Copy the weights into plain R matrices, so the saved model (and the Shiny app)
+#' can predict with base R only, without torch.
+net_weights <- function(fitted) {
+  sd <- fitted$model$state_dict()
+  w <- names(sd)[grepl("weight$", names(sd))]
+  lapply(w, function(nm) list(W = as.matrix(sd[[nm]]), b = as.numeric(sd[[sub("weight$", "bias", nm)]])))
+}
+```
+
+
+Parallel workers (separate R processes, needed because torch is not fork-safe) do not see the
+functions defined above, so we keep their code as text and run it in each worker.
+
+```{r helper-code}
+kc <- knitr::knit_code$get()
+HELPER_CODE <- unlist(kc[grep("^(setup|feat|pred|nn)-", names(kc))])
+length(HELPER_CODE)  # lines of helper code passed to the workers
+```
+
+# Part 1. Data, train/test split and exploratory analysis
+
+The test set is split off **first** and never looked at during EDA, preprocessing or tuning.
+All EDA below uses the training set only.
+
+
+```{r s01-1}
+suppressPackageStartupMessages({ library(dplyr); library(tidyr); library(jsonlite) })
+
+df <- read.csv(file.path(ROOT, "data", "bank-full.csv"), sep = ";", stringsAsFactors = FALSE)
+df$y01 <- as.integer(df$y == "yes")
+df$row_order <- seq_len(nrow(df)) # the file is in date order (May 2008 - Nov 2010)
+cat("rows x cols:", dim(df)[1], "x", 17, "\n")
+```
+
+### 1(b) Data description
+
+```{r s01-2}
+vars <- names(df)[1:17]
+desc <- data.frame(
+  variable = vars,
+  type = ifelse(sapply(df[vars], is.numeric), "numeric (int)", "categorical"),
+  levels_or_range = sapply(vars, function(v) if (is.numeric(df[[v]])) paste(min(df[[v]]), "to", max(df[[v]])) else as.character(length(unique(df[[v]])))),
+  n_unknown = sapply(vars, function(v) if (is.numeric(df[[v]])) 0L else sum(df[[v]] == "unknown"))
+)
+write.csv(desc, file.path(RES, "data_description.csv"), row.names = FALSE)
+print(desc, row.names = FALSE)
+```
+
+### Split: 80% train (EDA, preprocessing, tuning, CV), 20% test (final comparison only)
+
+```{r s01-3}
+idx_train <- strat_sample(df$y, 0.8 * nrow(df), seed = SEED)
+idx_test <- setdiff(seq_len(nrow(df)), idx_train)
+saveRDS(list(train = idx_train, test = idx_test), file.path(RES, "split_idx.rds"))
+tr <- df[idx_train, ]
+cat("train", nrow(tr), "test", length(idx_test), "train yes-rate", round(mean(tr$y01), 4), "\n")
+
+eda <- list(n_rows = nrow(df), n_cols = 17, n_train = length(idx_train), n_test = length(idx_test),
+            yes_rate_all = mean(df$y01), yes_rate_train = mean(tr$y01),
+            yes_rate_test = mean(df$y01[idx_test]))
+```
+
+### Class balance
+
+```{r s01-4}
+cb <- tr |> count(y) |> mutate(lab = paste0(format(n, big.mark = ","), "\n(", pct(n / sum(n)), ")"))
+p <- ggplot(cb, aes(y, n, fill = y)) + geom_col(width = 0.6) +
+  geom_text(aes(label = lab), vjust = -0.2, size = 2.8) +
+  scale_fill_manual(values = c(BLUE, ORANGE), guide = "none") +
+  scale_y_continuous(limits = c(0, max(cb$n) * 1.25)) +
+  labs(x = NULL, y = "clients", title = "Response y (training set)")
+save_fig(p, "eda_class_balance.png", 3.2, 2.6)
+```
+
+### Missing values: coded "unknown"
+
+```{r s01-5}
+miss <- sapply(RAW_CATEGORICAL, function(v) mean(tr[[v]] == "unknown"))
+miss <- sort(miss[miss > 0])
+eda$unknown_share_train <- as.list(round(miss, 4))
+eda$pdays_minus1_share_train <- mean(tr$pdays == -1)
+md <- data.frame(var = factor(names(miss), levels = names(miss)), share = miss)
+p_miss <- ggplot(md, aes(share * 100, var)) + geom_col(fill = BLUE, width = 0.55) +
+  geom_text(aes(label = pct(share)), hjust = -0.15, size = 2.8) + xlim(0, 100) +
+  labs(x = "% of training rows coded 'unknown'", y = NULL,
+       title = "Missing values (no NAs; missingness coded 'unknown')")
+save_fig(p_miss, "eda_missing.png", 4.4, 2.2)
+
+# Is missingness informative? yes-rate when unknown vs known
+eda$yes_rate_by_missingness <- lapply(setNames(names(miss), names(miss)), function(v)
+  list(yes_rate_unknown = mean(tr$y01[tr[[v]] == "unknown"]), yes_rate_known = mean(tr$y01[tr[[v]] != "unknown"])))
+print(do.call(rbind, lapply(eda$yes_rate_by_missingness, unlist)))
+```
+
+### Numeric predictors: distributions and outliers
+
+```{r s01-6}
+skew <- function(x) { m <- mean(x); s <- sd(x); n <- length(x); n / ((n - 1) * (n - 2)) * sum(((x - m) / s)^3) }
+long <- tr |> select(all_of(RAW_NUMERIC)) |> pivot_longer(everything()) |>
+  mutate(name = factor(name, levels = RAW_NUMERIC))
+lab_sk <- setNames(paste0(RAW_NUMERIC, "  (skew ", sprintf("%.1f", sapply(tr[RAW_NUMERIC], skew)), ")"), RAW_NUMERIC)
+p <- ggplot(long, aes(value)) + geom_histogram(bins = 50, fill = BLUE) +
+  facet_wrap(~name, scales = "free", labeller = as_labeller(lab_sk)) +
+  scale_y_continuous(trans = scales::pseudo_log_trans(base = 10), breaks = c(0, 10, 100, 1000, 10000)) +
+  labs(x = NULL, y = "count (log scale)", title = "Numeric predictors, training set")
+save_fig(p, "eda_numeric_hist.png", 8, 4.4)
+
+num_sum <- do.call(rbind, lapply(RAW_NUMERIC, function(v) {
+  x <- tr[[v]]; q <- quantile(x, c(.25, .75)); iqr <- diff(q)
+  data.frame(variable = v, skew = skew(x), min = min(x), median = median(x), p99 = unname(quantile(x, .99)),
+             max = max(x), pct_outside_1.5IQR = mean(x < q[1] - 1.5 * iqr | x > q[2] + 1.5 * iqr))
+}))
+write.csv(num_sum, file.path(RES, "numeric_summary.csv"), row.names = FALSE)
+eda$numeric_summary <- split(num_sum[-1], num_sum$variable) |> lapply(as.list)
+print(num_sum, digits = 3)
+
+bl <- tr |> select(y, age, balance, campaign, previous) |> pivot_longer(-y) |>
+  mutate(name = factor(name, levels = c("age", "balance", "campaign", "previous")))
+p <- ggplot(bl, aes(y, value, fill = y)) +
+  geom_boxplot(width = 0.5, outlier.size = 0.3, outlier.alpha = 0.3, alpha = 0.85) +
+  facet_wrap(~name, nrow = 1, scales = "free_y") +
+  scale_y_continuous(trans = scales::pseudo_log_trans(sigma = 1)) +
+  scale_fill_manual(values = c(BLUE, ORANGE), guide = "none") +
+  labs(x = "y", y = "value (pseudo-log axis)", title = "Outliers and relationship with y")
+save_fig(p, "eda_boxplots.png", 8, 2.8)
+```
+
+### Subscription rate by categorical predictors
+
+```{r s01-7}
+base <- mean(tr$y01)
+rate_plot <- function(v) {
+  r <- tr |> group_by(level = .data[[v]]) |> summarise(rate = mean(y01), n = n(), .groups = "drop")
+  r$level <- if (v == "month") factor(r$level, levels = rev(MONTHS)) else reorder(r$level, r$rate)
+  ggplot(r, aes(rate * 100, level)) + geom_col(fill = BLUE, width = 0.6) +
+    geom_vline(xintercept = base * 100, colour = ORANGE, linetype = "dashed", linewidth = 0.7) +
+    labs(title = v, x = "% subscribed", y = NULL) + theme(axis.text.y = element_text(size = 6.5))
+}
+cats6 <- c("poutcome", "month", "contact", "job", "housing", "education")
+p_rate <- wrap_plots(lapply(cats6, rate_plot), ncol = 3) +
+  plot_annotation(title = sprintf("Subscription rate by category (dashed = overall %s)", pct(base)))
+save_fig(p_rate, "eda_rate_by_category.png", 8.5, 5)
+p_fig1 <- (p_miss + labs(title = "(a) Share of training rows coded 'unknown'")) /
+  wrap_elements(full = wrap_plots(lapply(cats6, rate_plot), ncol = 3) +
+    plot_annotation(title = sprintf("(b) Subscription rate by category (dashed line = overall %s)", pct(base)))) +
+  plot_layout(heights = c(1, 4))
+save_fig(p_fig1, "fig1_missing_category.png", 8.5, 6.6)
+
+eda$yes_rate_by_category <- lapply(setNames(RAW_CATEGORICAL, RAW_CATEGORICAL), function(v) as.list(round(tapply(tr$y01, tr[[v]], mean), 4)))
+
+# Cramer's V (categoricals) and Spearman (numerics) with y
+cramer <- sapply(RAW_CATEGORICAL, function(v) {
+  ct <- table(tr[[v]], tr$y01); chi <- suppressWarnings(chisq.test(ct, correct = FALSE)$statistic)
+  unname(sqrt(chi / (sum(ct) * (min(dim(ct)) - 1))))
+})
+eda$cramers_v_with_y <- as.list(sort(cramer, decreasing = TRUE))
+eda$spearman_with_y <- as.list(sapply(RAW_NUMERIC, function(v) cor(tr[[v]], tr$y01, method = "spearman")))
+```
+
+### Numeric inter-correlations
+
+```{r s01-8}
+cm <- cor(tr[c(RAW_NUMERIC, "y01")], method = "spearman")
+cl <- as.data.frame(as.table(cm))
+p <- ggplot(cl, aes(Var2, Var1, fill = Freq)) + geom_tile(colour = "white") +
+  geom_text(aes(label = sprintf("%.2f", Freq), colour = abs(Freq) > 0.6), size = 2.5) +
+  scale_colour_manual(values = c("black", "white"), guide = "none") +
+  scale_fill_gradient2(low = BLUE, mid = "white", high = ORANGE, limits = c(-1, 1), name = NULL) +
+  scale_y_discrete(limits = rev) + labs(x = NULL, y = NULL, title = "Spearman correlations (training set)") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.position = "right")
+save_fig(p, "eda_corr.png", 4.6, 3.8)
+eda$pdays_previous_spearman <- cm["pdays", "previous"]
+```
+
+### Age, campaign and drift over time (file order)
+
+```{r s01-9}
+ab <- cut(tr$age, c(17, 25, 30, 40, 50, 60, 70, 100))
+r1 <- data.frame(band = levels(ab), rate = as.numeric(tapply(tr$y01, ab, mean)))
+r1$band <- factor(r1$band, levels = r1$band)
+p1 <- ggplot(r1, aes(band, rate * 100)) + geom_col(fill = BLUE) +
+  labs(x = "age band", y = "% yes", title = "% yes by age band") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 7))
+r2 <- tr |> mutate(c10 = pmin(campaign, 10)) |> group_by(c10) |> summarise(rate = mean(y01))
+p2 <- ggplot(r2, aes(c10, rate * 100)) + geom_line(colour = BLUE) + geom_point(colour = BLUE) +
+  labs(x = "campaign (10 = 10+)", y = "% yes", title = "% yes by # contacts this campaign")
+blk <- cut(rank(tr$row_order), 20, labels = FALSE)
+r3 <- data.frame(block = 1:20, rate = as.numeric(tapply(tr$y01, blk, mean)))
+p3 <- ggplot(r3, aes(block, rate * 100)) + geom_line(colour = ORANGE) + geom_point(colour = ORANGE) +
+  labs(x = "20 blocks, May 2008 to Nov 2010", y = "% yes", title = "% yes by position in file (time)")
+save_fig(p1 + p2 + p3, "eda_age_campaign_time.png", 8.5, 2.8)
+eda$yes_rate_first_half_vs_last_tenth <- c(mean(tr$y01[tr$row_order < nrow(df) / 2]),
+                                           mean(tr$y01[tr$row_order > nrow(df) * 0.9]))
+```
+
+### The leakage variable `duration` (dropped)
+
+```{r s01-10}
+eda$duration_spearman_with_y <- cor(tr$duration, tr$y01, method = "spearman")
+eda$duration_zero_calls_yes_rate <- if (any(tr$duration == 0)) mean(tr$y01[tr$duration == 0]) else NA
+eda$duration_zero_calls_n <- sum(tr$duration == 0)
+
+write_json(eda, file.path(RES, "eda.json"), auto_unbox = TRUE, pretty = TRUE, digits = 6)
+saveRDS(eda, file.path(RES, "eda.rds"))
+str(eda[c("n_train", "n_test", "yes_rate_train", "cramers_v_with_y", "yes_rate_first_half_vs_last_tenth")])
+```
+
+
+# Part 2. Model development and tuning (training data only)
+
+Three models, each = recipe (preprocessing) + learner, tuned with stratified 5-fold CV on the
+training set (80% of rows); the test set is not touched here. The recipe is re-prepped inside
+every CV fold, so no held-out row ever influences the preprocessing that is applied to it.
+
+* Lasso logistic regression (third model, ISLR 4.3 and 6.2.2): `glmnet`
+* Support vector machine, radial kernel (ISLR 9.3 to 9.4): `e1071` (libsvm), as in the ISLR 9.6 lab
+* Deep feed-forward neural network (ISLR 10.1, 10.2, 10.7): `torch` + `luz`, compared with a
+  single-hidden-layer network.
+
+### Data and cross-validation folds
+
+
+```{r s02-1}
+suppressPackageStartupMessages({ library(glmnet); library(e1071); library(dplyr); library(tidyr); library(jsonlite) })
+
+X <- load_raw(file.path(ROOT, "data", "bank-full.csv"))
+split <- readRDS(file.path(RES, "split_idx.rds"))
+tr <- X[split$train, ]; rownames(tr) <- NULL
+ytr <- as.integer(tr$y == "yes")
+folds <- strat_folds(tr$y, k = 5, seed = SEED)
+saveRDS(folds, file.path(RES, "cv_folds.rds"))
+S <- list()
+timed <- function(expr) { t0 <- proc.time()[["elapsed"]]; v <- force(expr); list(value = v, sec = proc.time()[["elapsed"]] - t0) }
+
+# Bake every CV fold once: recipe prepped on the 4 training folds only
+bake_folds <- function(d, f) {
+  lapply(sort(unique(f)), function(k) {
+    rec <- prep(bank_recipe(d[f != k, ]), training = d[f != k, ])
+    list(Za = bake_matrix(rec, d[f != k, ]), ya = as.integer(d$y[f != k] == "yes"),
+         Zv = bake_matrix(rec, d[f == k, ]), yv = as.integer(d$y[f == k] == "yes"), idx = which(f == k))
+  })
+}
+FB <- cached("fold_baked", bake_folds(tr, folds))
+```
+
+### 2(a) Lasso logistic regression
+
+log-odds p(x) = b0 + x'b, minimise  -(1/n) loglik + lambda * sum|b_j|  (glmnet scale) lambda tuned by 5-fold CV (same as cv.glmnet in the ISLR 6.5.2 lab, but with the recipe re-prepped in each fold), final lambda by the one-standard-error rule.
+
+```{r s02-2}
+rec_full <- prep(bank_recipe(tr), training = tr)
+Ztr <- bake_matrix(rec_full, tr)
+rec_full <- slim_recipe(rec_full)
+lam_max <- max(glmnet(Ztr, ytr, family = "binomial")$lambda)
+lam_grid <- exp(seq(log(lam_max), log(lam_max * 1e-3), length.out = 30))
+lasso_cv <- timed(lapply(FB, function(b) {
+  g <- glmnet(b$Za, b$ya, family = "binomial", alpha = 1, lambda = lam_grid)
+  pv <- predict(g, b$Zv, type = "response"); pa <- predict(g, b$Za, type = "response")
+  data.frame(lambda = lam_grid, cv = apply(pv, 2, function(p) auc_roc(b$yv, p)),
+             train = apply(pa, 2, function(p) auc_roc(b$ya, p)))
+}))
+lr <- bind_rows(lasso_cv$value, .id = "fold") |> group_by(lambda) |>
+  summarise(train_auc = mean(train), cv_auc = mean(cv), cv_sd = sd(cv), .groups = "drop") |> arrange(desc(lambda))
+g_full <- glmnet(Ztr, ytr, family = "binomial", alpha = 1, lambda = lam_grid)
+lr$n_nonzero <- sapply(lr$lambda, function(l) sum(coef(g_full, s = l)[-1] != 0))
+ib <- which.max(lr$cv_auc)
+lam_best <- lr$lambda[ib]
+lam_1se <- max(lr$lambda[lr$cv_auc >= lr$cv_auc[ib] - lr$cv_sd[ib] / sqrt(5)])
+write.csv(lr, file.path(RES, "lasso_cv.csv"), row.names = FALSE)
+print(as.data.frame(lr), digits = 4) # lasso: training and CV AUC for every lambda (Figure 4)
+S$lasso <- list(lambda_best = lam_best, lambda_1se = lam_1se, cv_auc_best = lr$cv_auc[ib], cv_auc_sd = lr$cv_sd[ib],
+                cv_auc_1se = lr$cv_auc[lr$lambda == lam_1se], tune_seconds = lasso_cv$sec,
+                n_nonzero_best = lr$n_nonzero[ib], n_nonzero_1se = lr$n_nonzero[lr$lambda == lam_1se],
+                n_features_total = ncol(Ztr), lambda_max = lam_max,
+                cv_auc_min_lambda_max = lr$cv_auc[1])
+str(S$lasso)
+
+lab_pts <- lr[seq(1, nrow(lr), by = 4), ]
+p <- ggplot(lr, aes(lambda)) +
+  geom_ribbon(aes(ymin = cv_auc - cv_sd, ymax = cv_auc + cv_sd), fill = ORANGE, alpha = 0.15) +
+  geom_line(aes(y = train_auc, colour = "training AUC")) + geom_point(aes(y = train_auc, colour = "training AUC"), size = 1) +
+  geom_line(aes(y = cv_auc, colour = "CV AUC")) + geom_point(aes(y = cv_auc, colour = "CV AUC"), size = 1) +
+  geom_vline(xintercept = c(lam_best, lam_1se), colour = INK2, linetype = c("dashed", "dotted")) +
+  geom_text(data = lab_pts, aes(y = cv_auc, label = n_nonzero), vjust = 1.8, size = 2.4, colour = INK2) +
+  scale_x_log10() + scale_colour_manual(values = c("training AUC" = BLUE, "CV AUC" = ORANGE)) +
+  labs(x = "lambda (L1 penalty, log scale)  ->  simpler model", y = "ROC-AUC",
+       title = "Lasso: complexity curve (numbers = non-zero coefficients)")
+save_fig(p, "lasso_complexity.png", 5, 3.2)
+
+lasso_fit <- timed(glmnet(Ztr, ytr, family = "binomial", alpha = 1, lambda = lam_grid))
+S$lasso$fit_seconds <- lasso_fit$sec
+cf <- as.matrix(coef(lasso_fit$value, s = lam_1se))[-1, 1]
+coefs <- data.frame(feature = names(cf), coef = cf, odds_ratio = exp(cf)) |> arrange(coef)
+write.csv(coefs, file.path(RES, "lasso_coefficients.csv"), row.names = FALSE)
+print(coefs[coefs$coef != 0, ], digits = 3, row.names = FALSE) # non-zero coefficients and odds ratios
+c2 <- coefs |> filter(coef != 0) |> mutate(feature = factor(feature, levels = feature))
+p <- ggplot(c2, aes(coef, feature, fill = coef > 0)) + geom_col(width = 0.7) +
+  geom_vline(xintercept = 0, colour = INK2, linewidth = 0.3) +
+  scale_fill_manual(values = c(BLUE, ORANGE), guide = "none") +
+  labs(x = "coefficient (log-odds per SD / per level)", y = NULL,
+       title = sprintf("Lasso coefficients at lambda_1SE (%d of %d non-zero)", nrow(c2), nrow(coefs))) +
+  theme(axis.text.y = element_text(size = 6))
+save_fig(p, "lasso_coefficients.png", 5, 5.8)
+lasso_obj <- list(type = "lasso", name = "Lasso logistic", recipe = rec_full, fit = lasso_fit$value, lambda = lam_1se)
+saveRDS(lasso_obj, file.path(MOD, "lasso_model.rds"))
+```
+
+### 2(b) Support vector machine (e1071::svm, i.e. libsvm, as in the ISLR 9.6 lab)
+
+e1071's `cost` is the price per unit of margin violation: LARGE cost = narrow margin, few violations. ISLR's C (eq. 9.15) is a BUDGET for violations: LARGE C = wide margin. The two are inversely related; below "cost" is e1071's. SVM training is O(n^2)-O(n^3), so the kernel and (cost, gamma) are tuned on a stratified 10,000-row subsample of the training set with 5-fold CV.
+
+```{r s02-3}
+sub <- strat_sample(tr$y, 10000, seed = SEED)
+trs <- tr[sub, ]; fs <- strat_folds(trs$y, 5, seed = SEED)
+FBs <- cached("fold_baked_sub", bake_folds(trs, fs))
+p_feat <- ncol(Ztr)
+balanced <- function(y) { n <- length(y); c(no = n / (2 * sum(y == 0)), yes = n / (2 * sum(y == 1))) } # = sklearn "balanced"
+cw_bal <- balanced(ytr)
+
+svm_cv_one <- function(cfg, FBx, train_auc = FALSE) {
+  t0 <- proc.time()[["elapsed"]]
+  r <- sapply(FBx, function(b) {
+    m <- svm(b$Za, factor(b$ya, levels = c(0, 1), labels = c("no", "yes")), kernel = cfg$kernel, cost = cfg$cost,
+             gamma = cfg$gamma, degree = if (is.null(cfg$degree)) 3 else cfg$degree, coef0 = if (is.null(cfg$coef0)) 0 else cfg$coef0,
+             class.weights = if (cfg$cw == "balanced") balanced(b$ya) else NULL, scale = FALSE, cachesize = 500)
+    c(cv = auc_roc(b$yv, svm_score(m, b$Zv)), train = if (train_auc) auc_roc(b$ya, svm_score(m, b$Za)) else NA)
+  })
+  data.frame(cfg, cv_auc = mean(r["cv", ]), cv_sd = sd(r["cv", ]), train_auc = mean(r["train", ]),
+             cpu_sec = proc.time()[["elapsed"]] - t0)
+}
+
+kernel_grid <- c(
+  lapply(c(0.01, 0.1, 1), function(C) list(kernel = "linear", cost = C, gamma = 1 / p_feat, cw = "balanced")),
+  unlist(lapply(c(2, 3), function(d) lapply(c(0.01, 0.1, 1), function(C)
+    list(kernel = "polynomial", cost = C, gamma = 1 / p_feat, degree = d, coef0 = 1, cw = "balanced"))), recursive = FALSE),
+  lapply(c(0.1, 1, 10), function(C) list(kernel = "radial", cost = C, gamma = 1 / p_feat, cw = "balanced"))
+)
+kr <- cached("svm_kernel", bind_rows(par_lapply(kernel_grid, function(g) svm_cv_one(g, FBs))))
+S$svm_kernel_cv_auc <- as.list(tapply(kr$cv_auc, kr$kernel, max))
+S$svm_kernel_seconds <- sum(kr$cpu_sec)
+write.csv(kr, file.path(RES, "svm_kernel_cv.csv"), row.names = FALSE)
+print(kr[, c("kernel", "cost", "degree", "cv_auc")])
+
+# With 11.7% positives the unweighted hinge loss is dominated by the "no" class.
+# class.weights multiply the cost of each class's violations: "balanced" = n/(2 n_k)
+# (about 0.57 for "no" and 4.3 for "yes", a 7.5-fold ratio).
+C_grid <- c(0.03, 0.1, 0.3, 1, 3, 10, 30)
+g_grid <- c(0.001, 0.003, 0.01, 0.03, 0.1, 0.3)
+rbf_grid <- unlist(lapply(c("none", "balanced"), function(cw) unlist(lapply(C_grid, function(C)
+  lapply(g_grid, function(g) list(kernel = "radial", cost = C, gamma = g, cw = cw))), recursive = FALSE)), recursive = FALSE)
+sr_all <- cached("svm_grid", bind_rows(par_lapply(rbf_grid, function(g) svm_cv_one(g, FBs, train_auc = TRUE))))
+write.csv(sr_all, file.path(RES, "svm_cv_all.csv"), row.names = FALSE)
+print(as.data.frame(sr_all[order(-sr_all$cv_auc), c("cw", "cost", "gamma", "train_auc", "cv_auc", "cv_sd")]), digits = 4, row.names = FALSE) # radial grid, best first
+S$svm_tune_seconds <- sum(sr_all$cpu_sec)
+S$svm_best_cv_by_class_weight <- as.list(tapply(sr_all$cv_auc, sr_all$cw, max))
+bi <- which.max(sr_all$cv_auc)
+bestC <- sr_all$cost[bi]; bestg <- sr_all$gamma[bi]; best_cw <- sr_all$cw[bi]
+S$svm <- list(cost = bestC, gamma = bestg, class_weight = best_cw, cv_auc_subsample = sr_all$cv_auc[bi])
+str(S$svm)
+sr <- sr_all[sr_all$cw == best_cw, ]
+
+hm <- sr |> select(cost, gamma, `training AUC` = train_auc, `5-fold CV AUC` = cv_auc) |>
+  pivot_longer(c(`training AUC`, `5-fold CV AUC`)) |> mutate(name = factor(name, levels = c("training AUC", "5-fold CV AUC")))
+p <- ggplot(hm, aes(factor(gamma), factor(cost), fill = value)) + geom_tile(colour = "white") +
+  geom_text(aes(label = sprintf("%.3f", value), colour = value > 0.85), size = 2.2) +
+  scale_colour_manual(values = c("black", "white"), guide = "none") +
+  scale_fill_gradient(low = "#eef4fc", high = "#0b3d7a", limits = c(0.6, 1), name = "AUC") +
+  facet_wrap(~name) + labs(x = "gamma (kernel width^-1)", y = "cost",
+                           title = sprintf("Radial SVM, class weights = %s, 10,000-row training subsample", best_cw)) +
+  theme(legend.position = "right", panel.grid = element_blank())
+save_fig(p, "svm_grid.png", 8.6, 3.4)
+
+cc <- bind_rows(
+  sr |> filter(gamma == bestg) |> transmute(x = cost, train = train_auc, cv = cv_auc, panel = sprintf("vary cost, gamma = %g", bestg)),
+  sr |> filter(cost == bestC) |> transmute(x = gamma, train = train_auc, cv = cv_auc, panel = sprintf("vary gamma, cost = %g", bestC))
+) |> pivot_longer(c(train, cv)) |> mutate(name = recode(name, train = "training", cv = "CV"))
+p <- ggplot(cc, aes(x, value, colour = name)) + geom_line() + geom_point(size = 1.2) +
+  facet_wrap(~panel, scales = "free_x") + scale_x_log10() + scale_colour_manual(values = c(training = BLUE, CV = ORANGE)) +
+  labs(x = "parameter (log)  ->  more flexible", y = "ROC-AUC", title = "Radial SVM complexity curves")
+save_fig(p, "svm_complexity.png", 8, 3)
+
+# Support vectors against cost (on the subsample, best gamma)
+rec_s <- prep(bank_recipe(trs), training = trs); Zs <- bake_matrix(rec_s, trs); ys <- trs$y
+sv_rows <- bind_rows(par_lapply(C_grid, function(C) {
+  cw <- if (best_cw == "balanced") balanced(as.integer(ys == "yes")) else NULL
+  m <- svm(Zs, ys, kernel = "radial", cost = C, gamma = bestg, class.weights = cw, scale = FALSE)
+  a <- abs(m$coefs[, 1]); ub <- C * (if (is.null(cw)) 1 else cw[as.character(ys[m$index])])
+  data.frame(cost = C, n_sv = m$tot.nSV, frac_sv = m$tot.nSV / length(ys),
+             at_bound = sum(a >= ub * (1 - 1e-6)), on_margin = sum(a < ub * (1 - 1e-6)))
+}))
+write.csv(sv_rows, file.path(RES, "svm_support_vectors.csv"), row.names = FALSE)
+print(sv_rows)
+
+# Final SVM on the whole training set. probability = TRUE adds Platt scaling
+# (libsvm fits a logistic curve to decision values from an internal 5-fold CV).
+cw_final <- if (best_cw == "balanced") cw_bal else NULL
+svm_final <- cached("svm_final", timed(svm(Ztr, tr$y, kernel = "radial", cost = bestC, gamma = bestg,
+                                           class.weights = cw_final, scale = FALSE, probability = TRUE, cachesize = 2000)))
+m <- svm_final$value
+a <- abs(m$coefs[, 1]); ub <- bestC * (if (is.null(cw_final)) 1 else cw_final[as.character(tr$y[m$index])])
+S$svm <- c(S$svm, list(fit_seconds = svm_final$sec, n_sv = m$tot.nSV, n_sv_per_class = setNames(as.list(m$nSV), m$levels),
+                       frac_sv = m$tot.nSV / nrow(tr), sv_at_bound = sum(a >= ub * (1 - 1e-6)), sv_on_margin = sum(a < ub * (1 - 1e-6)),
+                       class_weights = as.list(cw_bal)))
+svm_obj <- list(type = "svm", name = "SVM (radial)", recipe = rec_full, fit = m)
+saveRDS(svm_obj, file.path(MOD, "svm_model.rds"))
+str(S$svm)
+```
+
+### 2(c) Deep neural network (torch + luz)
+
+ReLU hidden layers, one output unit with a sigmoid (logit link), binary cross-entropy, Adam (lr 1e-3, batch 256), L2 weight decay + early stopping on a stratified 15% validation split of the training set. We choose the number of hidden layers (1-4) and the L2 strength on validation loss.
+
+```{r s02-4}
+iv <- strat_sample(tr$y, 0.15 * nrow(tr), seed = SEED)
+rec_nn <- prep(bank_recipe(tr[-iv, ]), training = tr[-iv, ]) # NN's own training part only
+Za <- bake_matrix(rec_nn, tr[-iv, ]); Zv <- bake_matrix(rec_nn, tr[iv, ])
+ya <- ytr[-iv]; yv <- ytr[iv]
+ARCHS <- list(`1` = 64, `2` = c(64, 32), `3` = c(128, 64, 32), `4` = c(128, 64, 32, 16))
+WDS <- c(0, 1e-4, 1e-3, 1e-2, 3e-2)
+configs <- expand.grid(depth = 1:4, wd = WDS, seed = 1:3)
+
+nn_par <- function(items, FUN) { # torch is not fork-safe: use a PSOCK cluster
+  cl <- parallel::makeCluster(N_CORES); on.exit(parallel::stopCluster(cl))
+  parallel::clusterExport(cl, c("ROOT", "HELPER_CODE", "Za", "Zv", "ya", "yv", "ARCHS"), envir = globalenv())
+  parallel::clusterEvalQ(cl, { eval(parse(text = HELPER_CODE), envir = globalenv())
+                               torch_set_num_threads(1); torch_set_num_interop_threads(1); NULL })
+  parallel::parLapplyLB(cl, items, FUN)
+}
+nn_search <- cached("nn_search", {
+  t0 <- proc.time()[["elapsed"]]
+  runs <- nn_par(split(configs, seq_len(nrow(configs))), function(cfg) {
+    t1 <- proc.time()[["elapsed"]]
+    f <- fit_net(Za, ya, ARCHS[[as.character(cfg$depth)]], cfg$wd, cfg$seed, epochs = 150, Zv = Zv, yv = yv, patience = 15)
+    h <- net_history(f); b <- h[which.min(h$valid_loss), ]
+    pv <- net_prob(f, Zv)   # restored best-epoch weights
+    cat(sprintf("depth %d  wd %g  seed %d  best epoch %d  (%.0f s)\n", cfg$depth, cfg$wd, cfg$seed, b$epoch,
+                proc.time()[["elapsed"]] - t1), file = file.path(ROOT, "results", "nn_search_progress.log"), append = TRUE)
+    data.frame(cfg, best_epoch = b$epoch, val_loss = log_loss(yv, pv), val_auc = auc_roc(yv, pv),
+               train_auc = auc_roc(ya, net_prob(f, Za)), epochs_run = max(h$epoch), sec = proc.time()[["elapsed"]] - t1)
+  })
+  list(runs = bind_rows(runs), elapsed = proc.time()[["elapsed"]] - t0)
+})
+nn_res <- nn_search$runs
+S$nn_search_seconds <- sum(nn_res$sec)
+write.csv(nn_res, file.path(RES, "nn_search_runs.csv"), row.names = FALSE)
+agg <- nn_res |> group_by(depth, wd) |>
+  summarise(val_loss = mean(val_loss), val_auc_sd = sd(val_auc), val_auc = mean(val_auc), train_auc = mean(train_auc),
+            best_epoch = mean(best_epoch), .groups = "drop") |>
+  mutate(hidden = sapply(as.character(depth), function(d) paste(ARCHS[[d]], collapse = "-")))
+write.csv(agg, file.path(RES, "nn_search.csv"), row.names = FALSE)
+print(as.data.frame(agg), digits = 4)
+
+# Selection: the deep network = the multi-layer (>= 2 hidden layers) configuration
+# with the lowest mean validation loss; the best single-layer net is kept as a
+# reference model to show what depth adds.
+pick <- function(a) a[which.min(a$val_loss), ]
+b1 <- pick(agg[agg$depth == 1, ]); bd <- pick(agg[agg$depth >= 2, ])
+ep <- function(b) as.integer(round(mean(nn_res$best_epoch[nn_res$depth == b$depth & nn_res$wd == b$wd])))
+S$nn1 <- list(depth = 1, hidden = ARCHS[["1"]], wd = b1$wd, epochs = ep(b1), val_loss = b1$val_loss, val_auc = b1$val_auc)
+S$nn <- list(depth = bd$depth, hidden = ARCHS[[as.character(bd$depth)]], wd = bd$wd, epochs = ep(bd),
+             val_loss = bd$val_loss, val_auc = bd$val_auc)
+str(S[c("nn1", "nn")])
+
+p <- ggplot(agg, aes(depth + (match(wd, WDS) - 3) * 0.07, val_auc, colour = factor(wd))) +
+  geom_errorbar(aes(ymin = val_auc - val_auc_sd, ymax = val_auc + val_auc_sd), width = 0.05) + geom_point(size = 1.6) +
+  geom_line(linewidth = 0.4) +
+  scale_x_continuous(breaks = 1:4, labels = paste0(1:4, "\n(", sapply(ARCHS, paste, collapse = "-"), ")")) +
+  scale_colour_manual(values = c(BLUE, ORANGE, AQUA, YELLOW, MAGENTA), labels = paste("L2 =", WDS)) +
+  labs(x = "hidden layers (units)", y = "validation AUC (mean ± SD, 3 seeds)", title = "Neural network: depth and L2 penalty")
+save_fig(p, "nn_depth.png", 5, 3.3)
+
+# Training / validation curves: chosen deep net vs a wide unregularised net (overfits)
+curves <- cached("nn_curves", nn_par(list(list(h = S$nn$hidden, wd = S$nn$wd), list(h = c(256, 256, 128, 64), wd = 0)),
+  function(a) net_history(fit_net(Za, ya, a$h, a$wd, seed = 1, epochs = 150, Zv = Zv, yv = yv, early_stop = FALSE))))
+write.csv(curves[[1]], file.path(RES, "nn_curve_best.csv"), row.names = FALSE)
+write.csv(curves[[2]], file.path(RES, "nn_curve_overfit.csv"), row.names = FALSE)
+cdat <- bind_rows(
+  curves[[1]] |> mutate(panel = sprintf("chosen: %s, L2 = %g", paste(S$nn$hidden, collapse = "-"), S$nn$wd)),
+  curves[[2]] |> mutate(panel = "no regularisation: 256-256-128-64, L2 = 0")) |>
+  select(epoch, panel, training = train_loss, validation = valid_loss) |> pivot_longer(c(training, validation))
+vmin <- cdat |> filter(name == "validation") |> group_by(panel) |> slice_min(value, n = 1, with_ties = FALSE)
+p <- ggplot(cdat, aes(epoch, value, colour = name)) + geom_line(linewidth = 0.6) +
+  geom_vline(data = vmin, aes(xintercept = epoch), linetype = "dashed", colour = INK2) +
+  facet_wrap(~panel, scales = "free_y") + scale_colour_manual(values = c(training = BLUE, validation = ORANGE)) +
+  labs(y = "binary cross-entropy", title = "Training and validation loss per epoch (dashed: minimum validation loss)")
+save_fig(p, "nn_curves.png", 8.4, 3.1)
+S$nn$curve_min_val_epoch <- vmin$epoch[1]
+S$nn_overfit <- with(curves[[2]], list(min_val_loss = min(valid_loss), epoch_min = epoch[which.min(valid_loss)],
+                                       final_val_loss = valid_loss[length(valid_loss)], final_train_loss = train_loss[length(train_loss)]))
+
+# Final networks: refit on the whole training set (recipe prepped on all training
+# rows) for the chosen number of epochs, no validation data.
+torch_set_num_threads(1)
+fit_final_net <- function(cfg) timed(fit_net(Ztr, ytr, cfg$hidden, cfg$wd, seed = SEED, epochs = cfg$epochs))
+nn_fit <- fit_final_net(S$nn); nn1_fit <- fit_final_net(S$nn1)
+n_par <- function(f) sum(sapply(f$model$parameters, function(w) w$numel()))
+S$nn$fit_seconds <- nn_fit$sec; S$nn$n_params <- n_par(nn_fit$value)
+S$nn1$fit_seconds <- nn1_fit$sec; S$nn1$n_params <- n_par(nn1_fit$value)
+nn_obj <- list(type = "nn", name = "Deep neural network", recipe = rec_full, layers = net_weights(nn_fit$value),
+               hidden = S$nn$hidden, wd = S$nn$wd, epochs = S$nn$epochs)
+nn1_obj <- list(type = "nn", name = "Single-layer NN", recipe = rec_full, layers = net_weights(nn1_fit$value),
+                hidden = S$nn1$hidden, wd = S$nn1$wd, epochs = S$nn1$epochs)
+stopifnot(max(abs(predict_bank(nn_obj, tr[1:500, ]) - net_prob(nn_fit$value, Ztr[1:500, ]))) < 1e-5)
+saveRDS(nn_obj, file.path(MOD, "nn_model.rds")); saveRDS(nn1_obj, file.path(MOD, "nn1_model.rds"))
+luz_save(nn_fit$value, file.path(MOD, "nn_luz.pt")); luz_save(nn1_fit$value, file.path(MOD, "nn1_luz.pt"))
+```
+
+### Comparable 5-fold CV on the full training set (same folds for all four models)
+
+Out-of-fold (OOF) predictions give a CV AUC / PR-AUC per model and are used to choose each model's classification threshold (max F1) without the test set.
+
+```{r s02-5}
+oof_one <- function(name, b) {
+  t0 <- proc.time()[["elapsed"]]
+  p <- switch(name,
+    "Lasso logistic" = as.numeric(predict(glmnet(b$Za, b$ya, family = "binomial", lambda = lam_grid), b$Zv, s = lam_1se, type = "response")),
+    "SVM (radial)" = svm_score(svm(b$Za, factor(b$ya, 0:1, c("no", "yes")), kernel = "radial", cost = bestC, gamma = bestg,
+                                   class.weights = if (best_cw == "balanced") balanced(b$ya) else NULL, scale = FALSE, cachesize = 1000), b$Zv),
+    { library(torch); torch_set_num_threads(1)
+      cfg <- if (name == "Deep neural network") S$nn else S$nn1
+      net_prob(fit_net(b$Za, b$ya, cfg$hidden, cfg$wd, seed = SEED, epochs = cfg$epochs), b$Zv) })
+  list(p = p, sec = proc.time()[["elapsed"]] - t0)
+}
+MODELS <- c("Lasso logistic", "SVM (radial)", "Deep neural network", "Single-layer NN")
+oof <- cached("oof", {
+  jobs <- expand.grid(model = MODELS, fold = seq_along(FB), stringsAsFactors = FALSE)
+  # SVM and lasso folds can fork; networks run in PSOCK workers (torch is not fork-safe)
+  is_nn <- grepl("NN|neural", jobs$model)
+  r1 <- par_lapply(which(!is_nn), function(j) oof_one(jobs$model[j], FB[[jobs$fold[j]]]))
+  cl <- parallel::makeCluster(N_CORES)
+  parallel::clusterExport(cl, c("ROOT", "HELPER_CODE", "FB", "S", "SEED", "jobs", "oof_one", "lam_grid", "lam_1se", "bestC", "bestg", "best_cw", "balanced"), envir = environment())
+  parallel::clusterEvalQ(cl, { eval(parse(text = HELPER_CODE), envir = globalenv()); library(glmnet); library(e1071); NULL })
+  r2 <- parallel::parLapplyLB(cl, which(is_nn), function(j) oof_one(jobs$model[j], FB[[jobs$fold[j]]]))
+  parallel::stopCluster(cl)
+  res <- vector("list", nrow(jobs)); res[which(!is_nn)] <- r1; res[which(is_nn)] <- r2
+  out <- list()
+  for (mname in MODELS) {
+    p <- numeric(nrow(tr)); sec <- 0
+    for (j in which(jobs$model == mname)) { p[FB[[jobs$fold[j]]]$idx] <- res[[j]]$p; sec <- sec + res[[j]]$sec }
+    out[[mname]] <- list(p = p, sec = sec)
+  }
+  out
+})
+cv_scores <- list(); oof_p <- list()
+for (mname in MODELS) {
+  p <- oof[[mname]]$p
+  if (mname == "SVM (radial)") { # Platt-scale OOF scores so thresholds live on the probability scale
+    pl <- glm(ytr ~ p, family = binomial); p <- as.numeric(fitted(pl)); S$svm$platt_oof <- unname(coef(pl))
+  }
+  fa <- sapply(seq_along(FB), function(k) auc_roc(ytr[folds == k], p[folds == k]))
+  fp <- sapply(seq_along(FB), function(k) avg_precision(ytr[folds == k], p[folds == k]))
+  th <- best_f1_threshold(ytr, p)
+  oof_p[[mname]] <- p
+  cv_scores[[mname]] <- list(cv_auc_mean = mean(fa), cv_auc_sd = sd(fa), cv_ap_mean = mean(fp), cv_ap_sd = sd(fp),
+                             threshold_maxF1 = th$threshold, oof_f1_at_threshold = th$f1, cv_seconds = oof[[mname]]$sec)
+}
+S$cv_full_train <- cv_scores
+str(cv_scores)
+saveRDS(oof_p, file.path(RES, "oof_predictions.rds"))
+saveRDS(S, file.path(RES, "models_summary.rds"))
+write_json(S, file.path(RES, "models_summary.json"), auto_unbox = TRUE, pretty = TRUE, digits = 6)
+str(S[c("lasso", "svm", "nn", "nn1")], max.level = 1, give.attr = FALSE) # the tuned models
+cat("done\n")
+```
+
+
+# Part 3. Test-set comparison, interpretation and the saved model
+
+The test set (20%, untouched so far) is used once here to compare the tuned models.
+Classification thresholds come from the training out-of-fold predictions, and the final model
+is chosen by the pre-declared rule (highest training-CV PR-AUC), not on the test set.
+
+### Load the data and the fitted models
+
+
+```{r s03-1}
+suppressPackageStartupMessages({ library(glmnet); library(e1071); library(dplyr); library(tidyr); library(jsonlite) })
+
+X <- load_raw(file.path(ROOT, "data", "bank-full.csv"))
+split <- readRDS(file.path(RES, "split_idx.rds"))
+tr <- X[split$train, ]; te <- X[split$test, ]
+ytr <- as.integer(tr$y == "yes"); yte <- as.integer(te$y == "yes")
+S <- readRDS(file.path(RES, "models_summary.rds"))
+FILES <- c("Lasso logistic" = "lasso", "SVM (radial)" = "svm", "Deep neural network" = "nn", "Single-layer NN" = "nn1")
+MODELS <- names(FILES)
+models <- lapply(FILES, function(f) {
+  m <- readRDS(file.path(MOD, paste0(f, "_model.rds")))
+  m$recipe <- slim_recipe(m$recipe); saveRDS(m, file.path(MOD, paste0(f, "_model.rds"))) # compact copy
+  m
+})
+fit_sec <- c(S$lasso$fit_seconds, S$svm$fit_seconds, S$nn$fit_seconds, S$nn1$fit_seconds)
+tune_sec <- c(S$lasso$tune_seconds, S$svm_tune_seconds + S$svm_kernel_seconds, S$nn_search_seconds, S$nn_search_seconds)
+names(fit_sec) <- names(tune_sec) <- MODELS
+```
+
+### Test metrics with bootstrap CIs
+
+```{r s03-2}
+set.seed(SEED)
+B <- 1000
+boot <- replicate(B, sample.int(length(yte), replace = TRUE), simplify = FALSE)
+probs <- list(); rows <- list()
+for (nm in MODELS) {
+  t0 <- proc.time()[["elapsed"]]; p <- predict_bank(models[[nm]], te); t_pred <- proc.time()[["elapsed"]] - t0
+  probs[[nm]] <- p
+  thr <- S$cv_full_train[[nm]]$threshold_maxF1
+  yhat <- as.integer(p >= thr)
+  aucs <- sapply(boot, function(b) auc_roc(yte[b], p[b])); aps <- sapply(boot, function(b) avg_precision(yte[b], p[b]))
+  tp <- sum(yhat == 1 & yte == 1); fp <- sum(yhat == 1 & yte == 0); fn <- sum(yhat == 0 & yte == 1); tn <- sum(yhat == 0 & yte == 0)
+  rows[[nm]] <- data.frame(model = nm, test_ROC_AUC = auc_roc(yte, p), AUC_lo = quantile(aucs, .025), AUC_hi = quantile(aucs, .975),
+    test_PR_AUC = avg_precision(yte, p), PR_lo = quantile(aps, .025), PR_hi = quantile(aps, .975),
+    Brier = brier(yte, p), log_loss = log_loss(yte, p), threshold = thr,
+    accuracy = (tp + tn) / length(yte), precision = tp / (tp + fp), recall = tp / (tp + fn),
+    F1 = 2 * tp / (2 * tp + fp + fn), TP = tp, FP = fp, FN = fn, TN = tn,
+    CV_AUC_train = S$cv_full_train[[nm]]$cv_auc_mean, CV_AUC_sd = S$cv_full_train[[nm]]$cv_auc_sd,
+    CV_PR_AUC_train = S$cv_full_train[[nm]]$cv_ap_mean,
+    train_AUC = auc_roc(ytr, predict_bank(models[[nm]], tr)),
+    tune_seconds = tune_sec[[nm]], fit_seconds = fit_sec[[nm]], predict_ms_per_1000 = 1000 * t_pred / length(yte) * 1000,
+    model_file_kB = file.size(file.path(MOD, paste0(FILES[[nm]], "_model.rds"))) / 1e3, row.names = NULL)
+}
+comp <- bind_rows(rows)
+write.csv(comp, file.path(RES, "test_comparison.csv"), row.names = FALSE)
+print(t(comp))
+
+# Paired bootstrap differences in AUC against the best model
+best <- comp$model[which.max(comp$test_ROC_AUC)]
+diffs <- list()
+for (nm in setdiff(MODELS, best)) {
+  d <- sapply(boot, function(b) auc_roc(yte[b], probs[[best]][b]) - auc_roc(yte[b], probs[[nm]][b]))
+  diffs[[paste(best, "minus", nm)]] <- list(mean = mean(d), ci = unname(quantile(d, c(.025, .975))), p_boot_le0 = mean(d <= 0))
+}
+str(diffs)
+```
+
+### ROC, precision-recall and calibration
+
+```{r s03-3}
+curve_pts <- function(y, p) {
+  o <- order(p, decreasing = TRUE); ys <- y[o]; ps <- p[o]; keep <- c(diff(ps) != 0, TRUE)
+  tp <- cumsum(ys)[keep]; fp <- cumsum(1 - ys)[keep]
+  data.frame(fpr = c(0, fp / sum(1 - y)), tpr = c(0, tp / sum(y)), recall = c(0, tp / sum(y)), precision = c(1, tp / (tp + fp)))
+}
+cols <- setNames(SERIES, MODELS)
+cd <- bind_rows(lapply(MODELS, function(nm) curve_pts(yte, probs[[nm]]) |> mutate(model = nm)))
+labA <- setNames(sprintf("%s (%.3f)", MODELS, comp$test_ROC_AUC), MODELS)
+labP <- setNames(sprintf("%s (%.3f)", MODELS, comp$test_PR_AUC), MODELS)
+cal <- bind_rows(lapply(MODELS, function(nm) {
+  p <- probs[[nm]]; bin <- cut(rank(p, ties.method = "first"), 10, labels = FALSE)
+  data.frame(model = nm, mean_p = tapply(p, bin, mean), obs = tapply(yte, bin, mean))
+}))
+g1 <- ggplot(cd, aes(fpr, tpr, colour = model)) + geom_abline(linetype = "dotted", colour = INK2) + geom_line(linewidth = 0.6) +
+  scale_colour_manual(values = cols, labels = labA) + labs(x = "false positive rate", y = "true positive rate", title = "ROC (test)") +
+  guides(colour = guide_legend(ncol = 1)) + theme(legend.position = c(0.62, 0.22), legend.text = element_text(size = 6))
+g2 <- ggplot(cd, aes(recall, precision, colour = model)) + geom_hline(yintercept = mean(yte), linetype = "dotted", colour = INK2) +
+  geom_path(linewidth = 0.5) + scale_colour_manual(values = cols, labels = labP) + labs(title = "Precision-recall (test)") +
+  guides(colour = guide_legend(ncol = 1)) + theme(legend.position = c(0.62, 0.8), legend.text = element_text(size = 6))
+g3 <- ggplot(cal, aes(mean_p, obs, colour = model)) + geom_abline(linetype = "dotted", colour = INK2) + geom_line() + geom_point(size = 1) +
+  scale_colour_manual(values = cols) + labs(x = "mean predicted probability", y = "observed fraction yes", title = "Calibration (test, deciles)") +
+  guides(colour = guide_legend(ncol = 1)) + theme(legend.position = c(0.35, 0.8), legend.text = element_text(size = 6))
+save_fig(g1 + g2 + g3, "test_roc_pr_calibration.png", 9.6, 3.3)
+
+gg <- comp |> select(model, `training (refit)` = train_AUC, `5-fold CV` = CV_AUC_train, test = test_ROC_AUC) |>
+  pivot_longer(-model) |> mutate(name = factor(name, levels = c("training (refit)", "5-fold CV", "test")),
+                                 model = factor(model, levels = MODELS))
+p <- ggplot(gg, aes(model, value, fill = name)) + geom_col(position = position_dodge(0.8), width = 0.75) +
+  geom_text(aes(label = sprintf("%.3f", value)), position = position_dodge(0.8), vjust = -0.3, size = 2.2) +
+  coord_cartesian(ylim = c(0.7, 0.86)) + scale_fill_manual(values = c(BLUE, ORANGE, AQUA)) +
+  labs(x = NULL, y = "ROC-AUC", title = "Generalisation gap (training vs CV vs test)")
+save_fig(p, "generalisation_gap.png", 6.4, 3)
+```
+
+### Final model: highest training-CV PR-AUC (pre-declared rule; not chosen on test)
+
+```{r s03-4}
+final_name <- MODELS[which.max(sapply(MODELS, function(nm) S$cv_full_train[[nm]]$cv_ap_mean))]
+final <- models[[final_name]]
+cat("FINAL:", final_name, "\n")
+```
+
+### Permutation importance on the test set (one score per original variable)
+
+```{r s03-5}
+perm_job <- expand.grid(model = MODELS, var = RAW_FEATURES, stringsAsFactors = FALSE)
+perm <- cached("perm_importance", {
+  base_ap <- sapply(MODELS, function(nm) avg_precision(yte, probs[[nm]]))
+  r <- par_lapply(seq_len(nrow(perm_job)), function(j) {
+    nm <- perm_job$model[j]; v <- perm_job$var[j]; set.seed(SEED + j)
+    drops <- replicate(10, { d <- te; d[[v]] <- d[[v]][sample.int(nrow(d))]; base_ap[[nm]] - avg_precision(yte, predict_bank(models[[nm]], d)) })
+    data.frame(model = nm, variable = v, mean = mean(drops), sd = sd(drops))
+  })
+  bind_rows(r)
+})
+write.csv(perm, file.path(RES, "permutation_importance.csv"), row.names = FALSE)
+print(perm |> select(model, variable, mean) |> pivot_wider(names_from = model, values_from = mean) |> as.data.frame(), digits = 3)
+pf <- perm |> filter(model == final_name) |> arrange(mean) |> mutate(variable = factor(variable, levels = variable))
+p <- ggplot(pf, aes(mean, variable)) + geom_col(fill = BLUE, width = 0.6) +
+  geom_errorbar(aes(xmin = mean - sd, xmax = mean + sd), width = 0.2, orientation = "y", colour = INK2) +
+  labs(x = "drop in test PR-AUC when the variable is shuffled", y = NULL, title = paste("Permutation importance:", final_name))
+save_fig(p, "perm_importance_final.png", 4.8, 3.6)
+ord <- perm |> group_by(variable) |> summarise(m = mean(mean)) |> arrange(m) |> pull(variable)
+p <- ggplot(perm |> mutate(variable = factor(variable, levels = ord), model = factor(model, levels = MODELS)),
+            aes(mean, variable, fill = model)) + geom_col(position = position_dodge(0.85), width = 0.8) +
+  scale_fill_manual(values = cols) + guides(fill = guide_legend(ncol = 2)) +
+  labs(x = "drop in test PR-AUC when the variable is shuffled", y = NULL, title = "Permutation importance, all models")
+save_fig(p, "perm_importance_all.png", 5.6, 4.6)
+```
+
+### SHAP values for the final model (model-agnostic, on the 15 raw variables)
+
+```{r s03-6}
+# fastshap: Monte Carlo approximation of Shapley values (Strumbelj & Kononenko),
+# adjusted so that the values add up to prediction minus average prediction.
+# install.packages(c("shapviz", "DALEX"))
+# install.packages(
+#   "fastshap",
+#   repos = c("https://bgreenwell.r-universe.dev", "https://cloud.r-project.org")
+# )
+
+library(shapviz)
+library(DALEX)
+library(fastshap)
+
+suppressPackageStartupMessages({ library(fastshap); library(shapviz); library(DALEX) })
+set.seed(SEED)
+ex_rows <- sample.int(nrow(te), 400)
+Xbg <- tr[sample.int(nrow(tr), 2000), RAW_FEATURES]
+Xex <- te[ex_rows, RAW_FEATURES]
+pfun <- function(object, newdata) predict_bank(object, newdata)
+shap_t <- system.time(sv <- cached("shap_final", fastshap::explain(final, X = Xbg, pred_wrapper = pfun, newdata = Xex,
+                                                                    nsim = 50, adjust = TRUE)))
+svz <- shapviz(sv, X = Xex, baseline = mean(pfun(final, Xbg)))
+shap_imp <- sort(colMeans(abs(as.matrix(sv))), decreasing = TRUE)
+write.csv(data.frame(variable = names(shap_imp), mean_abs_shap = shap_imp), file.path(RES, "shap_mean_abs.csv"), row.names = FALSE)
+print(round(shap_imp, 4))
+p1 <- sv_importance(svz, kind = "bar", max_display = 15, fill = BLUE) + labs(title = paste("SHAP importance:", final_name), x = "mean |SHAP| (change in P(yes))")
+p2 <- sv_importance(svz, kind = "beeswarm", max_display = 10, size = 0.6) + labs(title = "SHAP values, 400 test clients (top 10)", x = "SHAP value") +
+  theme(legend.position = "right", legend.title = element_text(size = 8))
+save_fig(p1 + p2 + plot_layout(widths = c(1, 1.4)), "shap_final.png", 9.6, 4)
+cat_shap <- lapply(c("poutcome", "month", "contact", "housing"), function(v)
+  as.list(round(sort(tapply(as.matrix(sv)[, v], Xex[[v]], mean)), 4)))
+names(cat_shap) <- c("poutcome", "month", "contact", "housing")
+str(cat_shap)
+
+# DALEX: partial-dependence profiles for the numeric inputs (ISLR 8.2.1-style "average effect")
+expl <- DALEX::explain(final, data = te[, RAW_FEATURES], y = yte, predict_function = pfun, label = final_name, verbose = FALSE)
+set.seed(SEED)
+pdp <- cached("pdp_final", DALEX::model_profile(expl, variables = c("age", "balance", "campaign", "day", "previous"), N = 1000))
+pd <- pdp$agr_profiles
+p <- ggplot(pd, aes(`_x_`, `_yhat_`)) + geom_line(colour = BLUE, linewidth = 0.8) + facet_wrap(~`_vname_`, scales = "free_x", nrow = 1) +
+  labs(x = NULL, y = "average P(yes)", title = paste("Partial dependence (DALEX):", final_name))
+save_fig(p, "pdp_final.png", 9, 2.6)
+```
+
+### Temporal robustness (limitation check)
+
+```{r s03-7}
+# Train on the first 80% of the file (earlier dates), test on the last 20%.
+cut_row <- floor(nrow(X) * 0.8)
+early <- X[1:cut_row, ]; late <- X[(cut_row + 1):nrow(X), ]
+ye <- as.integer(early$y == "yes"); yl <- as.integer(late$y == "yes")
+temporal <- cached("temporal", {
+  rec_e <- prep(bank_recipe(early), training = early)
+  Ze <- bake_matrix(rec_e, early); Zl <- bake_matrix(rec_e, late)
+  out <- list()
+  g <- glmnet(Ze, ye, family = "binomial", lambda = exp(seq(log(0.1), log(1e-4), length.out = 30)))
+  out[["Lasso logistic"]] <- as.numeric(predict(g, Zl, s = S$lasso$lambda_1se, type = "response"))
+  cw <- if (S$svm$class_weight == "balanced") c(no = length(ye) / (2 * sum(ye == 0)), yes = length(ye) / (2 * sum(ye == 1))) else NULL
+  m <- svm(Ze, early$y, kernel = "radial", cost = S$svm$cost, gamma = S$svm$gamma, class.weights = cw, scale = FALSE, cachesize = 2000)
+  out[["SVM (radial)"]] <- svm_score(m, Zl)
+  torch_set_num_threads(1)  # nn code was loaded in the setup section
+  for (nm in c("Deep neural network", "Single-layer NN")) {
+    cfg <- if (nm == "Deep neural network") S$nn else S$nn1
+    out[[nm]] <- net_prob(fit_net(Ze, ye, cfg$hidden, cfg$wd, seed = SEED, epochs = cfg$epochs), Zl)
+  }
+  lapply(out, function(s) list(auc_late = auc_roc(yl, s), ap_late = avg_precision(yl, s), mean_score_late = mean(s)))
+})
+temporal$yes_rate_early <- mean(ye); temporal$yes_rate_late <- mean(yl)
+str(temporal)
+```
+
+### Save the final deployable model + metadata, and unseen demo rows
+
+```{r s03-8}
+saveRDS(final, file.path(MOD, "final_model.rds"))
+meta <- list(model_name = final_name, threshold = S$cv_full_train[[final_name]]$threshold_maxF1, features = RAW_FEATURES,
+             test_roc_auc = comp$test_ROC_AUC[comp$model == final_name], test_pr_auc = comp$test_PR_AUC[comp$model == final_name],
+             base_rate_train = mean(ytr), data = "UCI Bank Marketing, bank-full.csv (duration removed)",
+             R = R.version.string, recipes = as.character(packageVersion("recipes")))
+write_json(meta, file.path(MOD, "final_model_meta.json"), auto_unbox = TRUE, pretty = TRUE, digits = 6)
+set.seed(SEED)
+demo_idx <- c(sample(which(yte == 1), 10), sample(which(yte == 0), 10))
+demo <- cbind(row_id_in_file = split$test[demo_idx], te[demo_idx, RAW_FEATURES])
+dir.create(file.path(ROOT, "app"), showWarnings = FALSE)
+write.csv(demo, file.path(ROOT, "app", "demo_unseen_clients.csv"), row.names = FALSE)
+demo_out <- demo; demo_out$actual_y <- as.character(te$y[demo_idx])
+demo_out$P_yes <- round(predict_bank(final, demo), 3)
+demo_out$predicted <- ifelse(demo_out$P_yes >= meta$threshold, "yes", "no")
+write.csv(demo_out, file.path(RES, "demo_predictions.csv"), row.names = FALSE)
+print(demo_out[, c("row_id_in_file", "age", "contact", "month", "poutcome", "P_yes", "predicted", "actual_y")])
+
+# The Shiny app folder is self-contained (needed for deployment to shinyapps.io); it uses
+# the helper files R/features.R and R/predict.R, which hold the same code as the setup section
+file.copy(c(file.path(ROOT, "R", c("features.R", "predict.R")), file.path(MOD, c("final_model.rds", "final_model_meta.json"))),
+          file.path(ROOT, "app"), overwrite = TRUE)
+
+ev <- list(final_model = final_name, comparison = comp, auc_diffs_vs_best = diffs, temporal_check = temporal,
+           shap_mean_abs = as.list(shap_imp), shap_seconds = shap_t[["elapsed"]], shap_category_means = cat_shap,
+           permutation_importance = perm, best_auc_model = best)
+saveRDS(ev, file.path(RES, "evaluation.rds"))
+write_json(ev, file.path(RES, "evaluation.json"), auto_unbox = TRUE, pretty = TRUE, digits = 6)
+cat("done\n")
+```
+
+
+# Part 4. Every number and table in the report, computed from the data
+
+Parts 1 to 3 fit the models and save their results. This part computes, from `bank-full.csv`
+and the objects fitted above, **every number, table and figure quoted in the report**, in
+report order. No number in the report is typed by hand. Each table here has the same
+layout as the report table it backs.
+
+The *ledger* below collects each quantity with the report section it appears in. It is
+saved to `results/report_numbers.csv`, and every report table is saved as
+`results/report_table_*.csv`.
+
+```{r r4-setup}
+#| results: asis
+suppressPackageStartupMessages({ library(dplyr); library(tidyr); library(jsonlite) })
+f2 <- function(x) formatC(x, format = "f", digits = 2); f3 <- function(x) formatC(x, format = "f", digits = 3)
+f4 <- function(x) formatC(x, format = "f", digits = 4)
+pc <- function(x, d = 1) paste0(formatC(100 * x, format = "f", digits = d), "%")
+nb <- function(x) trimws(format(round(x), big.mark = ","))
+g <- function(x) format(signif(x, 2), scientific = FALSE, drop0trailing = TRUE)
+
+# The ledger: one row per number quoted in the report
+LEDGER <- list()
+rn <- function(section, quantity, value) {
+  LEDGER[[length(LEDGER) + 1]] <<- data.frame(section = section, quantity = quantity, value = as.character(value))
+  invisible(value)
+}
+# show_table() prints a table as output: a formatted table in the rendered document,
+# a text table in the R console. Every table is also saved as a .csv file.
+show_table <- function(tab, caption = NULL) {
+  cat("\n\n", knitr::kable(tab, row.names = FALSE, caption = caption), "\n\n", sep = "\n")
+  invisible(tab)
+}
+show_ledger <- function(section) show_table(bind_rows(LEDGER) |> filter(section == !!section) |> select(-section) |>
+                                              rename(Quantity = quantity, `Value in report` = value),
+                                            caption = paste("Section", section))
+save_table <- function(tab, name, caption) {
+  write.csv(tab, file.path(RES, paste0("report_table_", name, ".csv")), row.names = FALSE)
+  show_table(tab, caption)
+}
+
+# Everything below is re-read from disk or from the objects fitted in Parts 1-3
+raw <- read.csv(file.path(ROOT, "data", "bank-full.csv"), sep = ";", stringsAsFactors = FALSE) # includes duration
+raw$y01 <- as.integer(raw$y == "yes")
+split <- readRDS(file.path(RES, "split_idx.rds"))
+trr <- raw[split$train, ]; ter <- raw[split$test, ]   # raw training / test rows (with duration)
+eda <- readRDS(file.path(RES, "eda.rds"))
+S <- readRDS(file.path(RES, "models_summary.rds"))
+ev <- readRDS(file.path(RES, "evaluation.rds"))
+comp <- ev$comparison; rownames(comp) <- comp$model
+meta <- fromJSON(file.path(MOD, "final_model_meta.json"))
+fin <- ev$final_model; fc <- comp[fin, ]
+MODELS <- comp$model
+```
+
+## Section 1(a)-(b): the data
+
+```{r r4-data}
+#| results: asis
+is_num <- sapply(raw[1:17], is.numeric)
+cat_vars <- setdiff(names(raw)[1:17][!is_num], "y")
+pkgs <- c("recipes", "glmnet", "e1071", "torch", "luz", "DALEX", "fastshap", "shapviz", "ggplot2", "patchwork", "shiny", "quarto")
+rn("Software", "R version", paste(R.version$major, R.version$minor, sep = "."))
+for (pk in pkgs) rn("Software", pk, if (requireNamespace(pk, quietly = TRUE)) as.character(packageVersion(pk)) else "not installed")
+rn("1(b)", "observations", nb(nrow(raw)))
+rn("1(b)", "variables in the file", ncol(raw) - 1)                # y01 was added above
+rn("1(b)", "numeric variables", paste(sum(is_num), ":", paste(names(raw)[1:17][is_num], collapse = ", ")))
+rn("1(b)", "categorical predictors", paste(length(cat_vars), ":", paste(sprintf("%s %d", cat_vars,
+   sapply(cat_vars, function(v) length(unique(raw[[v]])))), collapse = ", ")))
+rn("1(b)", "predictors modelled (duration removed)", length(RAW_FEATURES))
+rn("1(b)", "NA values in the file", sum(is.na(raw)))
+rn("1(b)", "date range (file order)", "May 2008 to November 2010 (documented by the data donors, not in the file)")
+rn("1(b)", "training rows (80%)", nb(length(split$train)))
+rn("1(b)", "test rows (20%)", nb(length(split$test)))
+rn("1(b)", "yes-rate, training / test", paste(pc(mean(trr$y01)), "/", pc(mean(ter$y01))))
+rn("1(b)", "accuracy of predicting \"no\" for everyone (training)", pc(1 - mean(trr$y01)))
+
+# duration (leakage) on the training rows
+z <- trr$duration == 0
+rn("1(a)", "training calls with duration 0 s", sum(z))
+rn("1(a)", "yes-rate among them", pc(mean(trr$y01[z])))
+rn("1(a)", "Spearman(duration, y), training", f2(cor(trr$duration, trr$y01, method = "spearman")))
+show_ledger("1(a)"); show_ledger("1(b)")
+```
+
+## Section 1(c): exploratory analysis (training rows only)
+
+```{r r4-eda}
+#| results: asis
+rate <- function(v) trr |> group_by(level = .data[[v]]) |> summarise(n = n(), yes_rate = mean(y01), .groups = "drop")
+
+# Missing values ("unknown")
+for (v in c("job", "education", "contact", "poutcome")) {
+  u <- trr[[v]] == "unknown"
+  rn("1(c)", paste0(v, ": share unknown; yes-rate unknown vs known"),
+     sprintf("%s; %s vs %s", pc(mean(u)), pc(mean(trr$y01[u])), pc(mean(trr$y01[!u]))))
+}
+rn("1(c)", "pdays = -1 (never contacted) share", pc(mean(trr$pdays == -1)))
+rn("1(c)", "job and education unknown below 5%?", all(c(mean(trr$job == "unknown"), mean(trr$education == "unknown")) < 0.05))
+
+# Distributions and outliers
+q <- function(x, p) unname(quantile(x, p))
+skew <- function(x) mean((x - mean(x))^3) / sd(x)^3
+out15 <- function(x) { iq <- IQR(x); mean(x < q(x, .25) - 1.5 * iq | x > q(x, .75) + 1.5 * iq) }
+rn("1(c)", "age skew", f2(skew(trr$age)))
+rn("1(c)", "balance skew; range (training); share beyond 1.5 IQR",
+   sprintf("%s; %s to %s EUR; %s", f2(skew(trr$balance)), nb(min(trr$balance)), nb(max(trr$balance)), pc(out15(trr$balance))))
+rn("1(c)", "campaign max; 99th percentile", paste(max(trr$campaign), ";", q(trr$campaign, .99)))
+rn("1(c)", "previous max; 99th percentile", paste(max(trr$previous), ";", q(trr$previous, .99)))
+
+# Relationships with the response
+po <- rate("poutcome")
+rn("1(c)", "poutcome = success vs unknown (never contacted): yes-rate",
+   paste(pc(po$yes_rate[po$level == "success"]), "vs", pc(po$yes_rate[po$level == "unknown"])))
+cramers_v <- function(x, y) { tb <- table(x, y); unname(sqrt(suppressWarnings(chisq.test(tb, correct = FALSE))$statistic / (sum(tb) * (min(dim(tb)) - 1)))) }
+rn("1(c)", "Cramér's V with y: poutcome; month", paste(f2(cramers_v(trr$poutcome, trr$y)), ";", f2(cramers_v(trr$month, trr$y))))
+mo <- rate("month") |> arrange(desc(n))
+rn("1(c)", "busiest month (n) and its yes-rate", sprintf("%s (%s) %s", mo$level[1], nb(mo$n[1]), pc(mo$yes_rate[1])))
+rn("1(c)", "months with yes-rate above 40%", paste(sprintf("%s %s", mo$level[mo$yes_rate > 0.4], pc(mo$yes_rate[mo$yes_rate > 0.4])), collapse = ", "))
+ho <- rate("housing")
+rn("1(c)", "yes-rate: no housing loan vs housing loan", paste(pc(ho$yes_rate[ho$level == "no"]), "vs", pc(ho$yes_rate[ho$level == "yes"])))
+jb <- rate("job") |> arrange(desc(yes_rate))
+rn("1(c)", "jobs with the highest yes-rate", paste(sprintf("%s %s", jb$level[1:2], pc(jb$yes_rate[1:2])), collapse = ", "))
+
+# Age: U-shape check (yes-rate by age band)
+age_tab <- trr |> mutate(band = cut(age, c(17, 24, 29, 39, 49, 59, 100), labels = c("18-24", "25-29", "30-39", "40-49", "50-59", "60+"))) |>
+  group_by(band) |> summarise(n = n(), yes_rate = mean(y01), .groups = "drop")
+show_table(age_tab |> mutate(yes_rate = pc(yes_rate)), "Yes-rate by age band (training)")
+mid_min <- min(age_tab$yes_rate[2:5])
+rn("1(c)", "age U-shape: 18-24 and 60+ rates vs lowest middle band",
+   sprintf("%s and %s vs %s (%s)", pc(age_tab$yes_rate[1]), pc(age_tab$yes_rate[6]), pc(mid_min), age_tab$band[2:5][which.min(age_tab$yes_rate[2:5])]))
+rn("1(c)", "age is U-shaped (both ends above every middle band)?", age_tab$yes_rate[1] > max(age_tab$yes_rate[2:5]) & age_tab$yes_rate[6] > max(age_tab$yes_rate[2:5]))
+
+# Campaign: does the yes-rate fall with the number of contacts?
+camp_tab <- trr |> mutate(k = pmin(campaign, 8)) |> group_by(contacts = ifelse(k == 8, "8+", as.character(k))) |>
+  summarise(n = n(), yes_rate = mean(y01), .groups = "drop")
+show_table(camp_tab |> mutate(yes_rate = pc(yes_rate)), "Yes-rate by number of contacts (training)")
+rn("1(c)", "yes-rate for 1 contact vs 8+ contacts", paste(pc(camp_tab$yes_rate[1]), "vs", pc(camp_tab$yes_rate[nrow(camp_tab)])))
+rn("1(c)", "yes-rate falls at every step from 1 to 8+ contacts?", all(diff(camp_tab$yes_rate) < 0))
+
+rn("1(c)", "Spearman(pdays, previous)", f2(cor(trr$pdays, trr$previous, method = "spearman")))
+nums <- c("age", "balance", "day", "campaign", "pdays", "previous")
+cm <- cor(trr[nums], method = "spearman"); cm[upper.tri(cm, diag = TRUE)] <- NA
+cm["previous", "pdays"] <- NA
+rn("1(c)", "largest other |Spearman| among numeric predictors", f2(max(abs(cm), na.rm = TRUE)))
+
+# Drift along the file (file is in date order)
+pos <- (split$train - 1) / (nrow(raw) - 1)
+rn("1(c)", "yes-rate in the first half vs the last tenth of the file",
+   paste(pc(mean(trr$y01[pos < 0.5])), "vs", pc(mean(trr$y01[pos >= 0.9]))))
+show_ledger("1(c)")
+```
+
+## Section 1(d): preprocessing (Table 1) — the values learned on the training rows
+
+```{r r4-prep}
+#| results: asis
+rec_tr <- prep(bank_recipe(X[split$train, ]), training = X[split$train, ])
+lim <- tidy(rec_tr, number = 1)
+modes <- tidy(rec_tr, number = 2)
+Ztr4 <- bake_matrix(rec_tr, X[split$train, ])
+rn("1(d)", "balance winsorised at (training 1st, 99th pct)", paste(nb(lim$value[1]), "and", nb(lim$value[2]), "EUR"))
+rn("1(d)", "campaign / previous capped at (training 99th pct)", paste(lim$value[3], "/", lim$value[4]))
+rn("1(d)", "imputed modes (job, education)", paste(modes$value, collapse = ", "))
+rn("1(d)", "model features: total = numeric + one-hot", paste(ncol(Ztr4), "=", length(NUM_OUT), "+", ncol(Ztr4) - length(NUM_OUT)))
+show_ledger("1(d)")
+```
+
+## Section 2(a): lasso
+
+```{r r4-lasso}
+#| results: asis
+lcv <- read.csv(file.path(RES, "lasso_cv.csv")); lco <- read.csv(file.path(RES, "lasso_coefficients.csv"))
+rn("2(a)", "λ grid: number of values; range", sprintf("%d; %s to %s", nrow(lcv), g(min(lcv$lambda)), g(max(lcv$lambda))))
+rn("2(a)", "best CV AUC (λ best)", sprintf("%s (λ = %s)", f3(S$lasso$cv_auc_best), g(S$lasso$lambda_best)))
+rn("2(a)", "λ chosen by the 1-SE rule", g(S$lasso$lambda_1se))
+rn("2(a)", "non-zero coefficients at λ(1-SE)", paste(sum(lco$coef != 0), "of", nrow(lco)))
+top <- lco[lco$coef != 0, ]; top <- top[order(top$coef), ]
+rn("2(a)", "largest odds ratios", paste(sprintf("%s %s", rev(tail(top$feature, 4)), f2(rev(tail(top$odds_ratio, 4)))), collapse = ", "))
+rn("2(a)", "smallest odds ratios", paste(sprintf("%s %s", head(top$feature, 3), f2(head(top$odds_ratio, 3))), collapse = ", "))
+rn("2(d)", "lasso: largest |training AUC - CV AUC| over the λ grid", f3(max(abs(lcv$train_auc - lcv$cv_auc))))
+rn("2(d)", "lasso: CV AUC at the largest λ (all coefficients 0 but one or none)", f3(lcv$cv_auc[which.max(lcv$lambda)]))
+show_ledger("2(a)")
+```
+
+## Section 2(b): SVM (Table 2: support vectors)
+
+```{r r4-svm}
+#| results: asis
+svk <- read.csv(file.path(RES, "svm_kernel_cv.csv")); svall <- read.csv(file.path(RES, "svm_cv_all.csv"))
+svsv <- read.csv(file.path(RES, "svm_support_vectors.csv"))
+kern <- tapply(svk$cv_auc, svk$kernel, max)
+rn("2(b)", "tuning subsample rows", nb(10000))
+rn("2(b)", "best CV AUC by kernel", paste(sprintf("%s %s", names(kern), f3(kern)), collapse = ", "))
+n <- length(ytr); cw <- c(no = n / (2 * sum(ytr == 0)), yes = n / (2 * sum(ytr == 1)))
+rn("2(b)", "balanced class weights no / yes; ratio", sprintf("%s / %s; %s-fold", f2(cw["no"]), f2(cw["yes"]), f2(cw["yes"] / cw["no"])))
+rn("2(b)", "best CV AUC unweighted vs balanced", paste(f3(S$svm_best_cv_by_class_weight$none), "vs", f3(S$svm_best_cv_by_class_weight$balanced)))
+rn("2(b)", "grid size (cost × γ); cost range; γ range",
+   sprintf("%d × %d; %s-%s; %s-%s", length(unique(svall$cost)), length(unique(svall$gamma)), g(min(svall$cost)), g(max(svall$cost)), g(min(svall$gamma)), g(max(svall$gamma))))
+rn("2(b)", "chosen cost, γ, weights (CV AUC)", sprintf("%s, %s, %s (%s)", S$svm$cost, S$svm$gamma, S$svm$class_weight, f3(S$svm$cv_auc_subsample)))
+rn("2(b)", "final SVM: training rows; support vectors (no / yes)",
+   sprintf("%s; %s (%s / %s)", nb(nrow(tr)), nb(S$svm$n_sv), nb(S$svm$n_sv_per_class$no), nb(S$svm$n_sv_per_class$yes)))
+rn("2(b)", "final SVM: share of training rows that are support vectors; at the bound; on the margin",
+   sprintf("%s; %s; %s", pc(S$svm$n_sv / nrow(tr)), nb(S$svm$sv_at_bound), nb(S$svm$sv_on_margin)))
+s2 <- svall[svall$cw == S$svm$class_weight, ]
+rn("2(d)", "SVM: highest training AUC on the grid; lowest CV AUC", paste(f3(max(s2$train_auc)), ";", f3(min(s2$cv_auc))))
+show_ledger("2(b)")
+t_sv <- data.frame(Cost = svsv$cost, `Support vectors` = sprintf("%s (%s)", nb(svsv$n_sv), pc(svsv$frac_sv, 0)),
+                   `At bound` = nb(svsv$at_bound), `On margin` = nb(svsv$on_margin), check.names = FALSE)
+save_table(t_sv, "support_vectors", sprintf("Support vectors against cost (10,000-row subsample, γ = %s, %s weights)", S$svm$gamma, S$svm$class_weight))
+```
+
+## Section 2(c): neural networks (Table 3: depth × weight decay; Table 4: final specifications)
+
+```{r r4-nn}
+#| results: asis
+runs <- read.csv(file.path(RES, "nn_search_runs.csv")); nns <- read.csv(file.path(RES, "nn_search.csv"))
+rn("2(c)", "search design: depths; weight decays; seeds; max epochs run",
+   sprintf("%s; %s; %d; %d (limit 150, patience 15)", paste(sort(unique(runs$depth)), collapse = ","), paste(sapply(sort(unique(runs$wd)), g), collapse = ", "),
+           length(unique(runs$seed)), max(runs$epochs_run)))
+rn("2(c)", "validation share of training; remaining share used to fit", paste(pc(0.15, 0), ";", pc(0.85, 0)))
+nn <- S$nn; nn1 <- S$nn1
+rn("2(c)", "deep NN: layers (units); weight decay; epochs; parameters",
+   sprintf("%d (%s); %s; %d; %s", nn$depth, paste(nn$hidden, collapse = ", "), g(nn$wd), nn$epochs, nb(nn$n_params)))
+rn("2(c)", "single-layer NN: units; weight decay; epochs; parameters", sprintf("64; %s; %d; %s", g(nn1$wd), nn1$epochs, nb(nn1$n_params)))
+rn("2(c)", "curves: chosen net's min validation loss at epoch", S$nn$curve_min_val_epoch)
+o <- S$nn_overfit
+rn("2(c)", "wide unregularised net: final train loss; val loss min (epoch) -> end",
+   sprintf("%s; %s (%d) -> %s", f3(o$final_train_loss), f3(o$min_val_loss), o$epoch_min, f2(o$final_val_loss)))
+by_depth <- nns |> group_by(depth) |> summarise(best_val_loss = min(val_loss), .groups = "drop")
+nowd <- runs |> filter(wd == 0) |> group_by(depth) |> summarise(train_auc = mean(train_auc), best_epoch = mean(best_epoch), .groups = "drop")
+show_table(left_join(by_depth, nowd, by = "depth") |> mutate(across(-depth, ~ round(.x, 4))), "By depth: best mean validation loss; with no weight decay, mean training AUC and best epoch")
+rn("2(d)", "range of best validation loss across depths", paste(f4(min(by_depth$best_val_loss)), "to", f4(max(by_depth$best_val_loss))))
+rn("2(d)", "no weight decay: training AUC by depth 1-4", paste(f3(nowd$train_auc), collapse = ", "))
+rn("2(d)", "no weight decay: training AUC rises at every extra layer?", all(diff(nowd$train_auc) > 0))
+rn("2(d)", "no weight decay: mean best epoch by depth 1-4", paste(round(nowd$best_epoch, 1), collapse = ", "))
+show_ledger("2(c)"); show_ledger("2(d)")
+
+w <- reshape(transform(nns[, c("depth", "wd", "val_loss", "val_auc")], cell = sprintf("%.4f (%.3f)", val_loss, val_auc))[, c("depth", "wd", "cell")],
+             idvar = "wd", timevar = "depth", direction = "wide")
+names(w) <- c("Weight decay", paste(1:4, ifelse(1:4 == 1, "layer", "layers"))); w[[1]] <- sapply(w[[1]], g)
+save_table(w, "nn_search", "Validation cross-entropy (validation AUC), mean of 3 seeds")
+arch <- function(h) paste(c(ncol(Ztr4), h, 1), collapse = "–")
+spec <- data.frame(Model = c("Lasso logistic", "SVM", "Deep NN", "Single-layer NN"), Specification = c(
+  sprintf("ℓ1 penalty λ = %s (1-SE rule), %d non-zero coefficients (glmnet)", g(S$lasso$lambda_1se), sum(lco$coef != 0)),
+  sprintf("Radial kernel, cost = %s, γ = %s, %s class weights, Platt-scaled probabilities (e1071)", S$svm$cost, S$svm$gamma, S$svm$class_weight),
+  sprintf("%s, ReLU/sigmoid, cross-entropy, Adam (lr 10⁻³, batch 256), weight decay %s, %d epochs (torch/luz)", arch(nn$hidden), g(nn$wd), nn$epochs),
+  sprintf("%s, same settings, weight decay %s, %d epochs", arch(nn1$hidden), g(nn1$wd), nn1$epochs)))
+save_table(spec, "final_specifications", "Final specifications")
+```
+
+## Section 3: validation and test comparison (Tables 5-7)
+
+```{r r4-test}
+#| results: asis
+rn("3(a)", "test rows; of which yes", paste(nb(length(yte)), ";", nb(sum(yte))))
+rn("3(a)", "bootstrap 95% CI half-width for AUC (final model; all models)",
+   sprintf("±%s; %s to %s", f3((fc$AUC_hi - fc$AUC_lo) / 2), f3(min((comp$AUC_hi - comp$AUC_lo) / 2)), f3(max((comp$AUC_hi - comp$AUC_lo) / 2))))
+rn("3(a)", "stratified CV: positives in each fold", pc(mean(ytr)))
+rn("3(a)", "bootstrap resamples", 1000)
+rn("3(b)", "thresholds (maximise F1 on training CV)", paste(sprintf("%s %s", MODELS, f2(comp$threshold)), collapse = ", "))
+rn("3(b)", "no-skill PR-AUC (test yes-rate)", f3(mean(yte)))
+D <- ev$auc_diffs_vs_best
+dl <- D[[grep("Lasso", names(D))]]
+nonlin <- comp[comp$model != "Lasso logistic", ]
+rn("3(b)", "test AUC of the non-linear models; lasso", sprintf("%s-%s; %s", f3(min(nonlin$test_ROC_AUC)), f3(max(nonlin$test_ROC_AUC)), f3(comp["Lasso logistic", "test_ROC_AUC"])))
+rn("3(b)", "best test AUC model; minus lasso (95% CI)", sprintf("%s; %+.3f (%+.3f to %+.3f)", ev$best_auc_model, dl$mean, dl$ci[1], dl$ci[2]))
+rn("3(b)", "differences whose CI is above 0", paste(names(D)[sapply(D, function(d) d$ci[1] > 0)], collapse = "; "))
+rn("3(b)", "final model (highest training-CV PR-AUC)", fin)
+rn("3(b)", "training-CV PR-AUC by model", paste(sprintf("%s %s", MODELS, f3(sapply(MODELS, function(m) S$cv_full_train[[m]]$cv_ap_mean))), collapse = "; "))
+rn("3(b)", "final: threshold; recall; precision", sprintf("%s; %s; %s", f2(meta$threshold), pc(fc$recall, 0), pc(fc$precision, 0)))
+rn("3(b)", "final: lift = precision / test yes-rate", sprintf("%s times %s", f2(fc$precision / mean(yte)), pc(mean(yte))))
+rn("3(b)", "largest |CV AUC - test AUC|", f2(max(abs(comp$CV_AUC_train - comp$test_ROC_AUC))))
+rn("3(b)", "lasso training vs test AUC", paste(f3(comp["Lasso logistic", "train_AUC"]), "vs", f3(comp["Lasso logistic", "test_ROC_AUC"])))
+top_dec <- cal |> group_by(model) |> slice_max(mean_p, n = 1) |> ungroup()
+rn("3(b)", "top calibration decile: mean predicted vs observed",
+   paste(sprintf("%s %s vs %s", top_dec$model, f3(top_dec$mean_p), f3(top_dec$obs)), collapse = "; "))
+rn("3(c)", "SVM final fit (minutes); networks' fit (minutes)",
+   sprintf("%s; %s", f2(comp["SVM (radial)", "fit_seconds"] / 60), paste(f2(comp[c("Deep neural network", "Single-layer NN"), "fit_seconds"] / 60), collapse = " and ")))
+rn("3(c)", "SVM prediction time / final model prediction time",
+   sprintf("%s ms vs %s ms per 1,000 = %s times", f2(comp["SVM (radial)", "predict_ms_per_1000"]), f2(fc$predict_ms_per_1000),
+           round(comp["SVM (radial)", "predict_ms_per_1000"] / fc$predict_ms_per_1000)))
+show_ledger("3(a)"); show_ledger("3(b)"); show_ledger("3(c)")
+
+t_test <- data.frame(Model = ifelse(comp$model == fin, paste0(comp$model, " (final)"), comp$model),
+  `Train AUC` = f3(comp$train_AUC), `5-fold CV AUC` = sprintf("%s ± %s", f3(comp$CV_AUC_train), f3(comp$CV_AUC_sd)),
+  `Test ROC-AUC (95% CI)` = sprintf("%s (%s–%s)", f3(comp$test_ROC_AUC), f3(comp$AUC_lo), f3(comp$AUC_hi)),
+  `Test PR-AUC (95% CI)` = sprintf("%s (%s–%s)", f3(comp$test_PR_AUC), f3(comp$PR_lo), f3(comp$PR_hi)),
+  Brier = f4(comp$Brier), Prec. = f3(comp$precision), Recall = f3(comp$recall), F1 = f3(comp$F1), check.names = FALSE)
+save_table(t_test, "test_comparison", sprintf("Test-set comparison (n = %s); thresholds %s; no-skill PR-AUC %s", nb(length(yte)),
+           paste(sprintf("%s %s", sub(" .*", "", comp$model), f2(comp$threshold)), collapse = ", "), f3(mean(yte))))
+t_diff <- data.frame(`Paired bootstrap difference in test AUC` = names(D), Mean = sprintf("%+.4f", sapply(D, `[[`, "mean")),
+                     `95% CI` = sapply(D, function(d) sprintf("[%+.4f, %+.4f]", d$ci[1], d$ci[2])), check.names = FALSE)
+save_table(t_diff, "auc_differences", "Paired bootstrap differences in test ROC-AUC (1,000 resamples)")
+t_cost <- data.frame(Model = comp$model, `Tuning (CPU-min)` = formatC(comp$tune_seconds / 60, format = "f", digits = 1),
+  `Final fit (s)` = formatC(comp$fit_seconds, format = "f", digits = 1),
+  `Prediction (ms per 1,000 clients)` = formatC(comp$predict_ms_per_1000, format = "f", digits = 1),
+  `Model file (kB)` = nb(comp$model_file_kB), check.names = FALSE)
+save_table(t_cost, "compute_cost", "Computational cost (prediction includes the recipe)")
+```
+
+## Section 4: interpretation and limitations (Table 8: temporal check)
+
+```{r r4-interp}
+#| results: asis
+pf <- ev$permutation_importance; pf <- pf[pf$model == fin, ]; pf <- pf[order(-pf$mean), ]
+rn("4(a)", "permutation repeats; SHAP test clients; SHAP permutations; SHAP background rows", "10; 400; 50; 2,000")
+rn("4(a)", "permutation importance, top 3 (drop in PR-AUC)", paste(sprintf("%s %s", pf$variable[1:3], f3(pf$mean[1:3])), collapse = ", "))
+si <- unlist(ev$shap_mean_abs)
+rn("4(a)", "mean |SHAP|, top 3", paste(sprintf("%s %s", names(si)[1:3], f3(si[1:3])), collapse = ", "))
+cs <- ev$shap_category_means; pp <- function(x) sprintf("%+.1f pp", 100 * x)
+for (v in names(cs)) rn("4(a)", paste("mean SHAP by level:", v), paste(sprintf("%s %s", names(cs[[v]]), pp(unlist(cs[[v]]))), collapse = ", "))
+# Direction of the numeric effects: rank correlation between a variable's value and its SHAP value
+svm_mat <- as.matrix(sv)
+for (v in c("campaign", "balance", "age"))
+  rn("4(a)", paste("Spearman(value, SHAP):", v), f2(cor(Xex[[v]], svm_mat[, v], method = "spearman")))
+pa <- pdp$agr_profiles; pa <- pa[pa$`_vname_` == "age", ]
+rn("4(a)", "age partial dependence: at youngest; minimum (age); at oldest",
+   sprintf("%s; %s (%s); %s", f3(pa$`_yhat_`[1]), f3(min(pa$`_yhat_`)), round(pa$`_x_`[which.min(pa$`_yhat_`)]), f3(tail(pa$`_yhat_`, 1))))
+tmp <- ev$temporal_check
+rn("4(b)", "temporal check: yes-rate early 80% vs late 20%", paste(pc(tmp$yes_rate_early), "vs", pc(tmp$yes_rate_late)))
+rn("4(b)", "temporal check: final model mean prediction vs actual late rate", paste(pc(tmp[[fin]]$mean_score_late), "vs", pc(tmp$yes_rate_late)))
+
+# duration: how much accuracy it would add (the report's leakage trade-off, measured on our data)
+dur_tr <- log1p(trr$duration); dur_te <- log1p(ter$duration)
+Zd_tr <- cbind(Ztr4, dur = (dur_tr - mean(dur_tr)) / sd(dur_tr))
+Zd_te <- cbind(bake_matrix(rec_tr, X[split$test, ]), dur = (dur_te - mean(dur_tr)) / sd(dur_tr))
+lam_path <- exp(seq(log(0.1), log(S$lasso$lambda_1se), length.out = 30))
+g_dur <- glmnet::glmnet(Zd_tr, ytr, family = "binomial", lambda = lam_path)
+auc_dur <- auc_roc(yte, as.numeric(predict(g_dur, Zd_te, s = S$lasso$lambda_1se, type = "response")))
+rn("4(b)", "lasso test AUC without vs with duration (same λ)", paste(f3(comp["Lasso logistic", "test_ROC_AUC"]), "vs", f3(auc_dur)))
+show_ledger("4(a)"); show_ledger("4(b)")
+t_tmp <- data.frame(Model = MODELS, `Test AUC (random split)` = f3(comp$test_ROC_AUC),
+  `AUC on later period` = f3(sapply(MODELS, function(m) tmp[[m]]$auc_late)),
+  `PR-AUC on later period` = f3(sapply(MODELS, function(m) tmp[[m]]$ap_late)), check.names = FALSE)
+save_table(t_tmp, "temporal", "Temporal robustness: trained on the earliest 80% of rows, tested on the latest 20%")
+```
+
+## Section 5: the saved model and the app (Figure 13, Table 9)
+
+```{r r4-deploy}
+#| results: asis
+# The saved R-only model reproduces torch's own predictions (whole test set)
+luz_fin <- luz_load(file.path(MOD, if (fin == "Deep neural network") "nn_luz.pt" else "nn1_luz.pt"))
+fin_obj <- readRDS(file.path(MOD, "final_model.rds"))
+d_max <- max(abs(predict_bank(fin_obj, te) - net_prob(luz_fin, bake_matrix(fin_obj$recipe, te))))
+rn("5(a)", "max |predict_bank - torch| on the test set", format(signif(d_max, 2)))
+rn("5(a)", "agrees to 1e-5?", d_max < 1e-5)
+rn("5(a)", "final model file size", paste(nb(file.size(file.path(MOD, "final_model.rds")) / 1e3), "kB"))
+rn("5(a)", "decision threshold", f3(meta$threshold))
+
+# What the app shows for its default inputs (app/app.R): same function the app calls
+client <- as_model_frame(data.frame(age = 40, job = "management", marital = "married", education = "tertiary", default = "no",
+  balance = 1000, housing = "no", loan = "no", contact = "cellular", day = 15, month = "may", campaign = 1,
+  pdays = -1, previous = 0, poutcome = "unknown"))
+p_client <- predict_bank(fin_obj, client)
+rn("5(b)", "app default client: P(subscribe); decision; lift over base rate",
+   sprintf("%s; %s; %s times", f3(p_client), ifelse(p_client >= meta$threshold, "call (yes)", "do not call (no)"), f2(p_client / meta$base_rate_train)))
+fig13 <- data.frame(what = factor(c("P(subscribe), this client", "decision threshold", "base rate (training)"),
+                                  levels = rev(c("P(subscribe), this client", "decision threshold", "base rate (training)"))),
+                    value = c(p_client, meta$threshold, meta$base_rate_train))
+p <- ggplot(fig13, aes(value, what, fill = what == "P(subscribe), this client")) + geom_col(width = 0.6) +
+  geom_text(aes(label = f3(value)), hjust = -0.15, size = 3) + scale_fill_manual(values = c(INK2, BLUE), guide = "none") +
+  scale_x_continuous(limits = c(0, max(fig13$value) * 1.3)) +
+  labs(x = "probability", y = NULL, title = "App output for the default client",
+       subtitle = "40-year-old married manager, tertiary education, mobile, May, not contacted before")
+save_fig(p, "app_default_client.png", 6, 2.2)
+
+# Table 9: app output for 20 unseen test clients (recomputed here from the saved model)
+demo <- read.csv(file.path(ROOT, "app", "demo_unseen_clients.csv"))
+demo$P_yes <- predict_bank(fin_obj, as_model_frame(demo[, RAW_FEATURES]))
+demo$predicted <- ifelse(demo$P_yes >= meta$threshold, "yes", "no")
+demo$actual <- as.character(raw$y[demo$row_id_in_file])
+dy <- demo$actual == "yes"
+rn("5(c)", "mean P(yes): subscribers vs non-subscribers", paste(f2(mean(demo$P_yes[dy])), "vs", f2(mean(demo$P_yes[!dy]))))
+rn("5(c)", "correct of 20; non-subscribers rejected; subscribers flagged",
+   sprintf("%d; %d of 10; %d of 10", sum(demo$predicted == demo$actual), sum(demo$predicted[!dy] == "no"), sum(demo$predicted[dy] == "yes")))
+show_ledger("5(a)"); show_ledger("5(b)"); show_ledger("5(c)")
+t_demo <- demo[, c("row_id_in_file", "age", "contact", "month", "poutcome")]
+t_demo$`P(yes)` <- f3(demo$P_yes); t_demo$Predicted <- demo$predicted; t_demo$Actual <- demo$actual
+names(t_demo)[1:5] <- c("Row in file", "Age", "Contact", "Month", "poutcome")
+save_table(t_demo, "demo", "App output for 20 unseen test-set clients")
+```
+
+## Appendix: Table A1 (variables in bank-full.csv, all 45,211 rows)
+
+```{r r4-tableA1}
+#| results: asis
+desc_txt <- c(age = "age in years", job = "type of job", marital = "marital status", education = "education level",
+  default = "has credit in default?", balance = "average yearly balance (EUR)", housing = "has housing loan?",
+  loan = "has personal loan?", contact = "contact communication type", day = "last contact day of month",
+  month = "last contact month", duration = "last call duration (s): excluded (leakage)",
+  campaign = "contacts during this campaign (incl. last)", pdays = "days since last contact in a previous campaign (−1 = never)",
+  previous = "contacts before this campaign", poutcome = "outcome of the previous campaign",
+  y = "response: subscribed to a term deposit?")   # wording from the UCI documentation
+vars <- names(raw)[1:17]
+lev <- function(v) { u <- sort(unique(raw[[v]])); if (length(u) > 4) paste(length(u), "levels") else paste(u, collapse = ", ") }
+tA1 <- data.frame(Variable = vars,
+  Type = ifelse(is_num[vars], "numeric", ifelse(sapply(vars, function(v) length(unique(raw[[v]]))) == 2, "binary", "categorical")),
+  Description = desc_txt[vars],
+  `Levels / range` = sapply(vars, function(v) if (is_num[[v]]) paste(nb(min(raw[[v]])), "to", nb(max(raw[[v]]))) else lev(v)),
+  `"unknown" (all data)` = sapply(vars, function(v) { k <- if (is_num[[v]]) 0 else sum(raw[[v]] == "unknown"); if (k == 0) "–" else nb(k) }),
+  check.names = FALSE)
+save_table(tA1, "A1_variables", "Table A1. Variables in bank-full.csv")
+```
+
+## The report's figures, in report order
+
+Every figure in the report is drawn by the code above and saved in `figures/`. Here they
+are again under their report numbers (Figure 13 in the report is a screenshot of the
+deployed app; the plot below shows the same output computed by `predict_bank()`).
+
+```{r r4-figures}
+#| fig-height: 4.5
+REPORT_FIGURES <- c(
+  "Figure 1. Missing values and subscription rate by category" = "fig1_missing_category.png",
+  "Figure 2. Distributions of the numeric predictors" = "eda_numeric_hist.png",
+  "Figure 3. Subscription rate by age band, contacts and along the file" = "eda_age_campaign_time.png",
+  "Figure 4. Lasso complexity curve" = "lasso_complexity.png",
+  "Figure 5. Radial SVM grid search" = "svm_grid.png",
+  "Figure 6. Validation AUC by depth and L2 penalty" = "nn_depth.png",
+  "Figure 7. Training and validation loss per epoch" = "nn_curves.png",
+  "Figure 8. SVM complexity curves" = "svm_complexity.png",
+  "Figure 9. Test ROC, precision-recall and calibration" = "test_roc_pr_calibration.png",
+  "Figure 10. Generalisation gap" = "generalisation_gap.png",
+  "Figure 11. Permutation importance, all models" = "perm_importance_all.png",
+  "Figure 12. SHAP importance and SHAP values" = "shap_final.png",
+  "Figure 13. App output for the default client" = "app_default_client.png",
+  "Figure A1. Box plots by response" = "eda_boxplots.png",
+  "Figure A2. Spearman correlations" = "eda_corr.png",
+  "Figure A3. Non-zero lasso coefficients" = "lasso_coefficients.png",
+  "Figure A4. Partial-dependence profiles" = "pdp_final.png")
+for (i in seq_along(REPORT_FIGURES)) {
+  img <- png::readPNG(file.path(FIG, REPORT_FIGURES[[i]]))
+  grid::grid.newpage()
+  grid::grid.raster(img, y = 0.47, height = 0.86)
+  grid::grid.text(names(REPORT_FIGURES)[i], y = 0.96, gp = grid::gpar(fontsize = 11, fontface = "bold"))
+}
+```
+
+## The full ledger
+
+```{r r4-ledger}
+#| results: asis
+ledger <- bind_rows(LEDGER)
+write.csv(ledger, file.path(RES, "report_numbers.csv"), row.names = FALSE)
+show_table(ledger |> rename(Section = section, Quantity = quantity, `Value in report` = value),
+           "Every number quoted in the report, by section")
+cat(nrow(ledger), "numbers written to results/report_numbers.csv;",
+    length(list.files(RES, "^report_table_")), "tables written to results/report_table_*.csv\n")
+```
+
+
+# Session information
+
+```{r session-info}
+sessionInfo()
+```
